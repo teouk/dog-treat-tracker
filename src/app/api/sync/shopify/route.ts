@@ -5,6 +5,7 @@ import { getDb } from '@/lib/db';
 import { ensureSchema } from '@/lib/migrate';
 import { getShopifyToken, fetchShopifyIncoming, SHOPIFY_STORE, SHOPIFY_API_VERSION } from '@/lib/shopify';
 import { applyShopifyIncoming } from '@/lib/outbound';
+import { withSyncLog } from '@/lib/sync-log';
 
 export const maxDuration = 60;
 
@@ -34,7 +35,7 @@ function variantLabel(v: ShopifyVariant): string | null {
   return null;
 }
 
-export async function GET() {
+async function handle() {
   const session = await auth();
   if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
@@ -151,3 +152,17 @@ export async function GET() {
     syncedAt: syncTime,
   });
 }
+
+export const GET = withSyncLog(
+  {
+    channel: 'shopify',
+    kind: 'stock',
+    field: 'shopify_quantity',
+    summarize: b => {
+      const deducted = Number(b.unitsDeducted) || 0;
+      return `${Number(b.upserted) || 0} variants across ${Number(b.grouped) || 0} products` +
+        (deducted ? `, ${deducted} incoming units deducted from DEPO` : '');
+    },
+  },
+  handle,
+);

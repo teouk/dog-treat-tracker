@@ -1,6 +1,9 @@
 'use client';
 import { useMemo, useRef, useState } from 'react';
 import type { InventoryItem } from '@/lib/inventory-view';
+import Dialog from '@/components/Dialog';
+import { IconSearch, IconX } from '@/components/Icons';
+import { count, plural } from '@/lib/format';
 
 type Line = { sku: string; quantity: string };
 
@@ -12,6 +15,10 @@ type Props = {
 
 /**
  * Record a pallet delivery: pick products, enter counts, submit once.
+ *
+ * Search results respond to the keyboard — Enter adds the first match, and
+ * focus lands in the new line's quantity — so a long delivery note can be
+ * keyed in without reaching for the mouse.
  *
  * The whole delivery posts as a single request so it is applied atomically —
  * a rejected line means nothing is written, rather than half a pallet
@@ -90,190 +97,180 @@ export default function BulkReceiveModal({ inventory, onClose, onSaved }: Props)
   }
 
   const field =
-    'w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 ' +
-    'outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/30 ' +
-    'dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 placeholder:text-slate-400';
+    'w-full rounded-md border border-line bg-raised px-3 py-2 text-sm text-ink ' +
+    'outline-none transition-colors placeholder:text-ink-3 focus:border-kraft focus:shadow-[0_0_0_1px_var(--kraft)]';
+  const labelCls = 'mb-1.5 block text-sm font-semibold text-ink-2';
 
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-slate-900/50 p-4 backdrop-blur-sm">
-      <div className="my-8 w-full max-w-2xl rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900">
-        <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4 dark:border-slate-800">
-          <div>
-            <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">Bulk order received</h2>
-            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-              Adds to shop stock and files a permanent delivery record.
-            </p>
-          </div>
-          <button
-            onClick={onClose}
-            className="rounded-lg p-1.5 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-slate-800"
-            aria-label="Close"
-          >
-            <svg className="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
-            </svg>
-          </button>
-        </div>
-
-        <div className="space-y-4 px-5 py-4">
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div>
-              <label className="mb-1 block text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
-                Reference
-              </label>
-              <input className={field} placeholder="PO-2026-114" value={reference} onChange={e => setReference(e.target.value)} />
-            </div>
-            <div>
-              <label className="mb-1 block text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
-                Supplier
-              </label>
-              <input className={field} placeholder="Optional" value={supplier} onChange={e => setSupplier(e.target.value)} />
-            </div>
-          </div>
-
-          <div>
-            <label className="mb-1 block text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
-              Add products
-            </label>
-            <div className="relative">
-              <input
-                ref={searchRef}
-                className={field}
-                placeholder="Search by product, variant or SKU…"
-                value={search}
-                onChange={e => setSearch(e.target.value)}
-              />
-              {matches.length > 0 && (
-                <ul className="absolute z-10 mt-1 max-h-64 w-full overflow-y-auto rounded-lg border border-slate-200 bg-white shadow-lg dark:border-slate-700 dark:bg-slate-800">
-                  {matches.map(item => (
-                    <li key={item.sku}>
-                      <button
-                        onClick={() => addLine(item.sku)}
-                        className="flex w-full items-center justify-between gap-3 px-3 py-2 text-left transition-colors hover:bg-slate-50 dark:hover:bg-slate-700"
-                      >
-                        <span className="min-w-0">
-                          <span className="block truncate text-sm font-medium text-slate-800 dark:text-slate-200">
-                            {item.group_name}
-                          </span>
-                          <span className="block truncate font-mono text-[11px] text-slate-400">
-                            {item.variant_label ? `${item.variant_label} · ` : ''}{item.sku}
-                          </span>
-                        </span>
-                        <span className="tnum shrink-0 text-xs text-slate-400">{item.shop_stock} in shop</span>
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          </div>
-
-          {lines.length > 0 && (
-            <div className="overflow-hidden rounded-lg border border-slate-200 dark:border-slate-800">
-              <table className="w-full">
-                <thead>
-                  <tr className="border-b border-slate-200 bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-400">
-                    <th className="px-3 py-2 text-left font-semibold">Product</th>
-                    <th className="w-28 px-3 py-2 text-right font-semibold">Received</th>
-                    <th className="w-24 px-3 py-2 text-right font-semibold">New total</th>
-                    <th className="w-10" />
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {lines.map(line => {
-                    const item = byLabel.get(line.sku);
-                    const qty = parseInt(line.quantity, 10);
-                    const valid = Number.isInteger(qty) && qty > 0;
-                    return (
-                      <tr key={line.sku}>
-                        <td className="px-3 py-2">
-                          <p className="truncate text-sm font-medium text-slate-800 dark:text-slate-200">
-                            {item?.group_name || line.sku}
-                          </p>
-                          <p className="truncate font-mono text-[11px] text-slate-400">
-                            {item?.variant_label ? `${item.variant_label} · ` : ''}{line.sku}
-                          </p>
-                        </td>
-                        <td className="px-3 py-2">
-                          <input
-                            type="number"
-                            min="1"
-                            autoFocus
-                            inputMode="numeric"
-                            value={line.quantity}
-                            onChange={e => setQuantity(line.sku, e.target.value)}
-                            className={`tnum w-full rounded-md border px-2 py-1 text-right text-sm outline-none focus:ring-2 focus:ring-blue-500/30 dark:bg-slate-800 dark:text-slate-100 ${
-                              line.quantity && !valid
-                                ? 'border-red-400 focus:border-red-500'
-                                : 'border-slate-200 focus:border-blue-500 dark:border-slate-700'
-                            }`}
-                          />
-                        </td>
-                        <td className="tnum px-3 py-2 text-right text-sm text-slate-500 dark:text-slate-400">
-                          {valid ? (item?.shop_stock || 0) + qty : '—'}
-                        </td>
-                        <td className="px-2 py-2 text-right">
-                          <button
-                            onClick={() => removeLine(line.sku)}
-                            className="rounded p-1 text-slate-300 transition-colors hover:bg-red-50 hover:text-red-500 dark:text-slate-600 dark:hover:bg-red-900/30"
-                            aria-label={`Remove ${line.sku}`}
-                          >
-                            <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
-                            </svg>
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-
-          <div>
-            <label className="mb-1 block text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
-              Note
-            </label>
-            <textarea
-              rows={2}
-              className={field}
-              placeholder="Anything worth recording about this delivery"
-              value={note}
-              onChange={e => setNote(e.target.value)}
-            />
-          </div>
-
-          {error && (
-            <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm font-medium text-red-700 dark:border-red-800 dark:bg-red-900/30 dark:text-red-300">
-              {error}
-            </div>
-          )}
-        </div>
-
-        <div className="flex items-center justify-between gap-3 border-t border-slate-200 px-5 py-4 dark:border-slate-800">
-          <p className="text-sm text-slate-500 dark:text-slate-400">
+    <Dialog
+      open
+      onClose={onClose}
+      locked={busy}
+      title="Receive delivery"
+      description="Adds the units to DEPO stock and files a permanent delivery record in History."
+      width="xl"
+      footer={
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p className="text-sm text-ink-2">
             {lines.length === 0
               ? 'No products added yet'
-              : <><span className="tnum font-bold text-slate-900 dark:text-slate-100">{totalUnits}</span> units across {lines.length} product{lines.length === 1 ? '' : 's'}</>}
+              : <><span className="font-bold text-ink">{count(totalUnits)}</span> units across {plural(lines.length, 'product')}</>}
           </p>
           <div className="flex gap-2">
             <button
               onClick={onClose}
-              className="rounded-lg border border-slate-200 px-4 py-2 text-sm font-semibold text-slate-600 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              disabled={busy}
+              className="rounded-md px-4 py-2 text-sm font-semibold text-ink-2 transition-colors hover:bg-surface hover:text-ink"
             >
               Cancel
             </button>
             <button
               onClick={submit}
               disabled={!ready || busy}
-              className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-400 dark:disabled:bg-slate-800 dark:disabled:text-slate-600"
+              className="rounded-md bg-kraft px-4 py-2 text-sm font-semibold text-kraft-ink transition-colors hover:bg-kraft-strong disabled:cursor-not-allowed disabled:opacity-40"
             >
-              {busy ? 'Saving…' : 'Record delivery'}
+              {busy ? 'Recording…' : 'Record delivery'}
             </button>
           </div>
         </div>
+      }
+    >
+      <div className="space-y-5 px-5 py-5">
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label htmlFor="rcv-ref" className={labelCls}>Reference</label>
+            <input id="rcv-ref" className={field} placeholder="PO-2026-114" value={reference} onChange={e => setReference(e.target.value)} />
+          </div>
+          <div>
+            <label htmlFor="rcv-supplier" className={labelCls}>Supplier</label>
+            <input id="rcv-supplier" className={field} placeholder="Optional" value={supplier} onChange={e => setSupplier(e.target.value)} />
+          </div>
+        </div>
+
+        <div>
+          <label htmlFor="rcv-search" className={labelCls}>Add products</label>
+          <div className="relative">
+            <IconSearch size={16} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-ink-3" />
+            <input
+              id="rcv-search"
+              ref={searchRef}
+              autoFocus
+              className={`${field} pl-9`}
+              placeholder="Search by product, variation or SKU"
+              value={search}
+              autoComplete="off"
+              onChange={e => setSearch(e.target.value)}
+              onKeyDown={e => {
+                if (e.key === 'Enter' && matches[0]) { e.preventDefault(); addLine(matches[0].sku); }
+              }}
+            />
+            {matches.length > 0 && (
+              <ul className="absolute z-10 mt-1 max-h-72 w-full overflow-y-auto rounded-md border border-line bg-raised py-1 shadow-lift">
+                {matches.map((item, i) => (
+                  <li key={item.sku}>
+                    <button
+                      onClick={() => addLine(item.sku)}
+                      className={`flex w-full items-center justify-between gap-3 px-3 py-2 text-left transition-colors hover:bg-surface ${i === 0 ? 'bg-surface/60' : ''}`}
+                    >
+                      <span className="min-w-0">
+                        <span className="block truncate text-sm font-medium text-ink">
+                          {item.group_name}
+                          {item.variant_label && <span className="font-normal text-ink-2"> {item.variant_label}</span>}
+                        </span>
+                        <span className="code block truncate text-xs text-ink-2">{item.sku}</span>
+                      </span>
+                      <span className="shrink-0 text-xs text-ink-2">
+                        <span className="font-semibold text-ink">{count(item.shop_stock || 0)}</span> in DEPO
+                      </span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </div>
+
+        {lines.length > 0 && (
+          <div className="overflow-hidden rounded-md border border-line">
+            <table className="w-full">
+              <thead>
+                <tr className="border-b border-line bg-raised text-left text-[13px] text-ink-2">
+                  <th className="px-3 py-2 font-semibold">Product</th>
+                  <th className="w-20 px-3 py-2 text-right font-semibold">In DEPO</th>
+                  <th className="w-28 px-3 py-2 text-right font-semibold text-kraft">Received</th>
+                  <th className="w-24 px-3 py-2 text-right font-semibold">New DEPO</th>
+                  <th className="w-10" />
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-line-soft">
+                {lines.map(line => {
+                  const item = byLabel.get(line.sku);
+                  const qty = parseInt(line.quantity, 10);
+                  const valid = Number.isInteger(qty) && qty > 0;
+                  return (
+                    <tr key={line.sku}>
+                      <td className="px-3 py-2">
+                        <p className="truncate text-sm font-medium text-ink">
+                          {item?.group_name || line.sku}
+                          {item?.variant_label && <span className="font-normal text-ink-2"> {item.variant_label}</span>}
+                        </p>
+                        <p className="code truncate text-xs text-ink-2">{line.sku}</p>
+                      </td>
+                      <td className="px-3 py-2 text-right text-sm text-ink-2">{count(item?.shop_stock || 0)}</td>
+                      <td className="depo-band px-3 py-2">
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          autoFocus
+                          aria-label={`Units received for ${item?.group_name || line.sku}`}
+                          value={line.quantity}
+                          onChange={e => setQuantity(line.sku, e.target.value.replace(/[^\d]/g, ''))}
+                          onKeyDown={e => {
+                            if (e.key === 'Enter') { e.preventDefault(); searchRef.current?.focus(); }
+                          }}
+                          className={`w-full rounded-md border bg-raised px-2 py-1 text-right text-sm font-semibold text-ink outline-none focus:border-kraft focus:shadow-[0_0_0_1px_var(--kraft)] ${
+                            line.quantity && !valid ? 'border-out' : 'border-line'
+                          }`}
+                        />
+                      </td>
+                      <td className="px-3 py-2 text-right text-sm font-semibold text-ink">
+                        {valid ? count((item?.shop_stock || 0) + qty) : <span className="text-ink-3">–</span>}
+                      </td>
+                      <td className="px-2 py-2 text-right">
+                        <button
+                          onClick={() => removeLine(line.sku)}
+                          className="grid h-7 w-7 place-items-center rounded text-ink-3 transition-colors hover:bg-raised hover:text-out"
+                          aria-label={`Remove ${line.sku}`}
+                        >
+                          <IconX size={15} />
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        <div>
+          <label htmlFor="rcv-note" className={labelCls}>Note</label>
+          <textarea
+            id="rcv-note"
+            rows={2}
+            className={field}
+            placeholder="Batch numbers, damaged cases, anything worth recording"
+            value={note}
+            onChange={e => setNote(e.target.value)}
+          />
+        </div>
+
+        {error && (
+          <div role="alert" className="rounded-md border border-[color-mix(in_oklab,var(--out)_45%,var(--line))] bg-[color-mix(in_oklab,var(--out)_9%,var(--surface))] px-3 py-2 text-sm font-medium text-ink">
+            {error}
+          </div>
+        )}
       </div>
-    </div>
+    </Dialog>
   );
 }

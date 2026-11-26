@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { auth } from '@/auth';
 import { runFastSync, NoSkusError } from '@/lib/sync';
 import { syncWorkbookAfterStockChange } from '@/lib/workbook/auto-sync';
+import { withSyncLog } from '@/lib/sync-log';
 
 export const maxDuration = 60;
 
@@ -13,7 +14,7 @@ export const maxDuration = 60;
  * Runs the same code path as the in-app refresh button so the two can
  * never disagree about stock levels.
  */
-export async function GET(request: NextRequest) {
+async function handle(request: NextRequest) {
   const cronSecret = process.env.CRON_SECRET;
   const isCron = !!cronSecret && request.headers.get('authorization') === `Bearer ${cronSecret}`;
 
@@ -38,3 +39,17 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ success: false, error: message }, { status: 500 });
   }
 }
+
+// Every run, from the button or the nightly cron, is recorded for History.
+export const GET = withSyncLog(
+  {
+    channel: 'amazon',
+    kind: 'stock',
+    field: 'fba_quantity',
+    summarize: b => {
+      const failed = Number(b.failedBatches) || 0;
+      return `${Number(b.updated) || 0} FBA SKUs refreshed` + (failed ? `, ${failed} batch(es) failed` : '');
+    },
+  },
+  handle,
+);

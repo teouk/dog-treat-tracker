@@ -1,99 +1,140 @@
 'use client';
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { useSession, signOut } from 'next-auth/react';
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { useSession } from 'next-auth/react';
 import Login from '@/components/Login';
-import ThemeToggle from '@/components/ThemeToggle';
+import AppHeader, { PageSpinner } from '@/components/AppHeader';
 import StockAdjuster from '@/components/StockAdjuster';
 import GroupNameEditor from '@/components/GroupNameEditor';
 import BulkReceiveModal from '@/components/BulkReceiveModal';
-import Nav from '@/components/Nav';
+import SettingsDialog from '@/components/SettingsDialog';
+import SyncRail, { StaleWarning, type ChannelSync } from '@/components/SyncRail';
+import Toast, { type Notice, type NoticeTone } from '@/components/Toast';
+import {
+  IconChevron, IconCollapse, IconExpand, IconPallet, IconPencil, IconSearch,
+  IconSettings, IconSortAsc, IconSortDesc, IconX, Spinner,
+} from '@/components/Icons';
 import {
   type InventoryItem, type Channel, type StatusFilter, type Status, type ProductGroup,
   LOW_STOCK_THRESHOLD, statusOf, totalStock, buildGroups,
 } from '@/lib/inventory-view';
+import { count, plural } from '@/lib/format';
+import { useNow } from '@/lib/use-now';
 
-const STATUS_STYLES: Record<Status, { dot: string; text: string; label: string }> = {
-  in:  { dot: 'bg-emerald-500', text: 'text-emerald-700 dark:text-emerald-400', label: 'In stock' },
-  low: { dot: 'bg-amber-500',   text: 'text-amber-700 dark:text-amber-400',     label: 'Low' },
-  out: { dot: 'bg-red-500',     text: 'text-red-700 dark:text-red-400',         label: 'Out' },
+type SortKey = 'name-asc' | 'name-desc' | 'stock-asc' | 'stock-desc';
+
+const SORTS: Array<{ key: SortKey; label: string }> = [
+  { key: 'name-asc', label: 'Name A–Z' },
+  { key: 'name-desc', label: 'Name Z–A' },
+  { key: 'stock-asc', label: 'Lowest stock first' },
+  { key: 'stock-desc', label: 'Highest stock first' },
+];
+
+const STATUS_STYLES: Record<Status, { text: string; bg: string; tint: string; label: string }> = {
+  in:  { text: 'text-ok',  bg: 'bg-ok',  tint: 'bg-[color-mix(in_oklab,var(--ok)_13%,transparent)]',  label: 'In stock' },
+  low: { text: 'text-low', bg: 'bg-low', tint: 'bg-[color-mix(in_oklab,var(--low)_14%,transparent)]', label: 'Low' },
+  out: { text: 'text-out', bg: 'bg-out', tint: 'bg-[color-mix(in_oklab,var(--out)_14%,transparent)]', label: 'Out' },
 };
 
 function StatusPill({ status }: { status: Status }) {
   const s = STATUS_STYLES[status];
   return (
-    <span className={`inline-flex items-center gap-1.5 text-xs font-semibold ${s.text}`}>
-      <span className={`h-1.5 w-1.5 rounded-full ${s.dot}`} />
+    <span className={`inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 text-xs font-semibold ${s.text} ${s.tint}`}>
+      <span aria-hidden className={`h-1.5 w-1.5 rounded-full ${s.bg}`} />
       {s.label}
     </span>
   );
 }
 
-function StatTile({ label, value, sub, tone, active, onClick }: {
-  label: string; value: number; sub?: string; tone: Status | 'all'; active: boolean; onClick: () => void;
-}) {
-  const tones: Record<string, string> = {
-    all:  'text-slate-900 dark:text-slate-100',
-    in:   'text-emerald-600 dark:text-emerald-400',
-    low:  'text-amber-600 dark:text-amber-400',
-    out:  'text-red-600 dark:text-red-400',
-  };
-  return (
-    <button
-      onClick={onClick}
-      className={`rounded-xl border px-4 py-3 text-left transition-all ${
-        active
-          ? 'border-slate-900 dark:border-slate-100 bg-white dark:bg-slate-900 shadow-sm'
-          : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-slate-300 dark:hover:border-slate-700'
-      }`}
-    >
-      <p className={`tnum text-2xl font-bold ${tones[tone]}`}>{value}</p>
-      <p className="mt-0.5 text-xs font-medium text-slate-500 dark:text-slate-400">{label}</p>
-      {sub && <p className="mt-0.5 text-[11px] text-slate-400 dark:text-slate-500">{sub}</p>}
-    </button>
-  );
+/**
+ * Identity of the current inventory data. Figures only flash when this
+ * changes, so a save or sync lights up what moved while filtering, sorting
+ * or expanding (which also change the numbers a row shows) stays still.
+ */
+const DataVersion = createContext<unknown>(null);
+
+/**
+ * A figure that briefly lights up when the stock behind it changes, so the
+ * result of a save or a sync is visible where it landed rather than only in
+ * a toast.
+ */
+function Flash({ value, className = '' }: { value: number; className?: string }) {
+  const version = useContext(DataVersion);
+  const ref = useRef<HTMLSpanElement>(null);
+  const prev = useRef({ value, version });
+  useEffect(() => {
+    const was = prev.current;
+    prev.current = { value, version };
+    if (was.value === value || was.version === version) return;
+    ref.current?.animate(
+      [
+        { backgroundColor: 'color-mix(in oklab, var(--kraft) 38%, transparent)' },
+        { backgroundColor: 'transparent' },
+      ],
+      { duration: 1400, easing: 'ease-out' },
+    );
+  }, [value, version]);
+  return <span ref={ref} className={`-mx-1 rounded px-1 ${className}`}>{count(value)}</span>;
 }
 
-function Num({ value, muted }: { value: number; muted?: boolean }) {
+/** A read-only channel figure. Zero stays legible — it is information. */
+function Num({ value }: { value: number }) {
   return (
-    <span className={`tnum text-sm ${
-      muted && value === 0
-        ? 'text-slate-300 dark:text-slate-700'
-        : 'font-medium text-slate-700 dark:text-slate-300'
-    }`}>
-      {value}
+    <span className={`text-sm ${value === 0 ? 'text-ink-3' : 'font-medium text-ink-2'}`}>
+      <Flash value={value} />
     </span>
   );
 }
 
 export default function InventoryDashboard() {
   const { status: authStatus } = useSession();
+  const now = useNow();
   const [inventory, setInventory] = useState<InventoryItem[]>([]);
   const [fetching, setFetching] = useState(true);
   const [amazonLoading, setAmazonLoading] = useState(false);
   const [fullSyncLoading, setFullSyncLoading] = useState(false);
   const [shopifyLoading, setShopifyLoading] = useState(false);
   const [ebayLoading, setEbayLoading] = useState(false);
-  const [syncStatus, setSyncStatus] = useState('');
+  const [notice, setNotice] = useState<Notice | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [channel, setChannel] = useState<Channel>('all');
+  const [sort, setSort] = useState<SortKey>('name-asc');
   const [shopifyConnected, setShopifyConnected] = useState(false);
   const [ebayConnected, setEbayConnected] = useState(false);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [showReceive, setShowReceive] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
   const [deductAmazon, setDeductAmazon] = useState(true);
 
-  const headerRef = useRef<HTMLElement>(null);
+  const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+
+  // The filter bar is sticky and its height changes as it wraps; the table
+  // header pins directly beneath it, so measure rather than guess.
+  const filtersRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    const el = headerRef.current;
+    const el = filtersRef.current;
     if (!el) return;
     const apply = () =>
-      document.documentElement.style.setProperty('--app-header-h', `${el.offsetHeight}px`);
+      document.documentElement.style.setProperty('--filters-h', `${el.offsetHeight}px`);
     apply();
     const observer = new ResizeObserver(apply);
     observer.observe(el);
     return () => observer.disconnect();
   }, [authStatus]);
+
+  // "/" jumps to search from anywhere that isn't already a text field.
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey) return;
+      const t = e.target as HTMLElement | null;
+      if (t && (t.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName))) return;
+      e.preventDefault();
+      searchRef.current?.focus();
+    }
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   useEffect(() => {
     if (authStatus !== 'authenticated') return;
@@ -132,9 +173,17 @@ export default function InventoryDashboard() {
     if (Array.isArray(data)) setInventory(data);
   }
 
-  function flash(message: string, ms = 4500) {
-    setSyncStatus(message);
-    setTimeout(() => setSyncStatus(''), ms);
+  /** An in-flight message that stays until the work finishes. */
+  function progress(text: string) {
+    if (noticeTimer.current) clearTimeout(noticeTimer.current);
+    setNotice({ text, tone: 'working' });
+  }
+
+  /** A result message that clears itself; a newer message cancels the old timer. */
+  function flash(text: string, ms = 4500, tone: NoticeTone = 'done') {
+    if (noticeTimer.current) clearTimeout(noticeTimer.current);
+    setNotice({ text, tone });
+    noticeTimer.current = setTimeout(() => setNotice(null), ms);
   }
 
   /**
@@ -151,7 +200,7 @@ export default function InventoryDashboard() {
    */
   async function runAmazonStockRefresh() {
     setAmazonLoading(true);
-    setSyncStatus('Refreshing Amazon stock…');
+    progress('Refreshing Amazon stock…');
 
     try {
       const res = await fetch('/api/sync');
@@ -171,7 +220,7 @@ export default function InventoryDashboard() {
       if (body.failedBatches) bits.push(`${body.failedBatches} batch(es) failed`);
       flash(`Amazon stock refreshed — ${bits.join(', ')}`);
     } catch (e) {
-      flash(e instanceof Error ? e.message : 'Sync failed', 6000);
+      flash(e instanceof Error ? e.message : 'Sync failed', 15000, 'error');
     }
 
     setAmazonLoading(false);
@@ -192,7 +241,7 @@ export default function InventoryDashboard() {
    */
   async function runAmazonSync({ fresh = false }: { fresh?: boolean } = {}) {
     setFullSyncLoading(true);
-    setSyncStatus(
+    progress(
       fresh
         ? 'Building a brand-new Amazon listings report — this can take a few minutes…'
         : 'Starting full Amazon refresh…'
@@ -224,13 +273,13 @@ export default function InventoryDashboard() {
           flash(`Sync complete — ${bits.join(', ')}`, 7000);
         } else {
           token = body.token || token;
-          setSyncStatus(body.progress || 'Working…');
+          progress(body.progress || 'Working…');
         }
       }
 
-      if (!done) flash('Sync did not finish. Run it again to resume.', 6000);
+      if (!done) flash('Sync did not finish. Run it again to resume.', 6000, 'error');
     } catch (e) {
-      flash(e instanceof Error ? e.message : 'Sync failed', 6000);
+      flash(e instanceof Error ? e.message : 'Sync failed', 15000, 'error');
     }
 
     setFullSyncLoading(false);
@@ -238,7 +287,7 @@ export default function InventoryDashboard() {
 
   async function triggerShopifySync() {
     setShopifyLoading(true);
-    setSyncStatus('Syncing Shopify…');
+    progress('Syncing Shopify…');
     try {
       const res = await fetch('/api/sync/shopify');
       const body = await res.json().catch(() => ({}));
@@ -246,14 +295,14 @@ export default function InventoryDashboard() {
       await fetchInventory();
       flash(`Synced ${body.upserted || 0} variants across ${body.grouped || 0} products`);
     } catch (e) {
-      flash(e instanceof Error ? e.message : 'Sync failed', 5000);
+      flash(e instanceof Error ? e.message : 'Sync failed', 5000, 'error');
     }
     setShopifyLoading(false);
   }
 
   async function triggerEbaySync() {
     setEbayLoading(true);
-    setSyncStatus('Syncing eBay…');
+    progress('Syncing eBay…');
     try {
       const res = await fetch('/api/sync/ebay');
       const body = await res.json().catch(() => ({}));
@@ -281,30 +330,36 @@ export default function InventoryDashboard() {
         console.info('[ebay] full unmatched list logged above — see docs/ebay-sync.md');
       }
     } catch (e) {
-      flash(e instanceof Error ? e.message : 'Sync failed', 6000);
+      flash(e instanceof Error ? e.message : 'Sync failed', 15000, 'error');
     }
     setEbayLoading(false);
   }
 
+  // Confirmation happens in the settings dialog before either of these runs.
   async function disconnectEbay() {
-    if (!confirm('Disconnect eBay? You will need to re-authorise to sync again.')) return;
     await fetch('/api/ebay/disconnect', { method: 'POST' });
     setEbayConnected(false);
+    flash('eBay disconnected');
   }
 
   async function disconnectShopify() {
-    if (!confirm('Disconnect Shopify? You will need to re-authorise to sync again.')) return;
     await fetch('/api/shopify/disconnect', { method: 'POST' });
     setShopifyConnected(false);
+    flash('Shopify disconnected');
   }
 
   async function saveDeduction(enabled: boolean) {
+    const previous = deductAmazon;
     setDeductAmazon(enabled);
-    await fetch('/api/settings', {
+    const res = await fetch('/api/settings', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ deductOutboundAmazon: enabled }),
-    });
+    }).catch(() => null);
+    if (!res?.ok) {
+      setDeductAmazon(previous);
+      throw new Error('Settings did not save');
+    }
   }
 
   function applyStock(sku: string, next: number) {
@@ -338,322 +393,384 @@ export default function InventoryDashboard() {
 
   const allGroups = useMemo(() => buildGroups(channelItems), [channelItems]);
 
-  const stats = useMemo(() => {
-    let inStock = 0, low = 0, out = 0;
-    for (const g of allGroups) {
-      if (g.status === 'out') out++;
-      else if (g.status === 'low') low++;
-      else inStock++;
-    }
-    return { total: allGroups.length, variants: channelItems.length, inStock, low, out };
-  }, [allGroups, channelItems]);
-
-  const groups = useMemo(() => {
-    let list = allGroups;
-    const q = searchQuery.trim().toLowerCase();
-
-    if (q) {
-      list = list.filter(g =>
-        g.name.toLowerCase().includes(q) ||
-        g.items.some(i =>
-          i.sku.toLowerCase().includes(q) ||
-          (i.variant_label || '').toLowerCase().includes(q) ||
-          (i.product_name || '').toLowerCase().includes(q)
-        )
-      );
-    }
-    if (statusFilter !== 'all') list = list.filter(g => g.status === statusFilter);
-    return list;
-  }, [allGroups, searchQuery, statusFilter]);
-
-  // A search hit inside a collapsed family would otherwise be invisible.
-  const openKeys = useMemo(
-    () => (searchQuery.trim() ? new Set(groups.map(g => g.key)) : expanded),
-    [searchQuery, groups, expanded]
+  /** Variations per product before any filter, so a filtered family still renders as one. */
+  const familySize = useMemo(
+    () => new Map(allGroups.map(g => [g.key, g.items.length])),
+    [allGroups]
   );
 
-  const lastSync = useMemo(() => {
-    const field = channel === 'shopify' ? 'shopify_synced_at' : 'last_sync_at';
-    const times = inventory
-      .map(i => i[field])
-      .filter((d): d is string => !!d)
-      .map(d => new Date(d).getTime());
-    return times.length ? new Date(Math.max(...times)) : null;
-  }, [inventory, channel]);
+  /**
+   * Counted per SKU, not per product. A family that is healthy in total can
+   * still have a variation at zero, and that variation is what needs
+   * reordering — counting families hid it behind the family total.
+   */
+  const stats = useMemo(() => {
+    let inStock = 0, low = 0, out = 0;
+    for (const item of channelItems) {
+      const s = statusOf(totalStock(item));
+      if (s === 'out') out++;
+      else if (s === 'low') low++;
+      else inStock++;
+    }
+    return { products: allGroups.length, skus: channelItems.length, inStock, low, out };
+  }, [allGroups, channelItems]);
 
-  if (authStatus === 'loading') {
-    return (
-      <div className="grid min-h-screen place-items-center bg-slate-50 dark:bg-slate-950">
-        <div className="h-6 w-6 animate-spin rounded-full border-2 border-slate-300 border-t-slate-800 dark:border-slate-700 dark:border-t-slate-200" />
-      </div>
-    );
-  }
+  const query = searchQuery.trim().toLowerCase();
+  const filtering = query !== '' || statusFilter !== 'all';
+
+  const groups = useMemo(() => {
+    // Filter SKUs first, then group what is left: a search for "15cm" or the
+    // Out of stock filter shows just the matching variations of each family.
+    const visible = channelItems.filter(i => {
+      if (statusFilter !== 'all' && statusOf(totalStock(i)) !== statusFilter) return false;
+      if (!query) return true;
+      return (
+        i.group_name.toLowerCase().includes(query) ||
+        i.sku.toLowerCase().includes(query) ||
+        (i.variant_label || '').toLowerCase().includes(query) ||
+        (i.product_name || '').toLowerCase().includes(query)
+      );
+    });
+
+    const list = buildGroups(visible);
+    const byStock = (a: InventoryItem, b: InventoryItem) => totalStock(a) - totalStock(b);
+    switch (sort) {
+      case 'name-desc':
+        list.reverse();
+        break;
+      case 'stock-asc':
+        list.sort((a, b) => a.total - b.total || a.name.localeCompare(b.name));
+        for (const g of list) g.items.sort(byStock);
+        break;
+      case 'stock-desc':
+        list.sort((a, b) => b.total - a.total || a.name.localeCompare(b.name));
+        for (const g of list) g.items.sort((a, b) => byStock(b, a));
+        break;
+    }
+    return list;
+  }, [channelItems, statusFilter, query, sort]);
+
+  const families = groups.filter(g => (familySize.get(g.key) || 0) > 1);
+  const allExpanded = families.length > 0 && families.every(g => expanded.has(g.key));
+
+  const lastSync = useMemo(() => {
+    const latest = (field: 'last_sync_at' | 'shopify_synced_at' | 'ebay_synced_at') => {
+      const times = inventory
+        .map(i => i[field])
+        .filter((d): d is string => !!d)
+        .map(d => new Date(d).getTime());
+      return times.length ? new Date(Math.max(...times)) : null;
+    };
+    return {
+      amazon: latest('last_sync_at'),
+      shopify: latest('shopify_synced_at'),
+      ebay: latest('ebay_synced_at'),
+    };
+  }, [inventory]);
+
+  /**
+   * Days since any Amazon figure last moved, once that is long enough to mean
+   * the nightly sync is broken. The cron runs daily, so two days without a
+   * write is never normal. Without this, stock froze for over two months with
+   * nothing on screen but a small date nobody reads.
+   */
+  const amazonStaleDays = useMemo(() => {
+    if (!lastSync.amazon) return null;
+    const days = Math.floor((now - lastSync.amazon.getTime()) / 86_400_000);
+    return days >= 2 ? days : null;
+  }, [lastSync, now]);
+
+  if (authStatus === 'loading') return <PageSpinner />;
   if (authStatus === 'unauthenticated') return <Login />;
 
-  // FBA and Shop are the two inputs to Total, so they show on every tab —
+  // FBA and DEPO are the two inputs to Total, so they show on every tab —
   // hiding them on the Shopify tab left a Total with no visible source.
   // The Shopify column is informational and hidden on the Amazon tab.
   const showShopify = channel === 'all' || channel === 'shopify';
   const showEbay = channel === 'all' || channel === 'ebay';
-  // Controls the Amazon sync buttons only, not which columns are rendered.
-  const showAmazonSync = channel === 'all' || channel === 'amazon';
-  // Product, FBA, Shop, Total, Status, plus Shopify and eBay when shown.
+  // Product, FBA, DEPO, Total, Status, plus Shopify and eBay when shown.
   const colSpan = 5 + (showShopify ? 1 : 0) + (showEbay ? 1 : 0);
 
-  const channelTabs: Array<{ key: Channel; label: string }> = [
-    { key: 'all', label: 'All channels' },
-    { key: 'amazon', label: 'Amazon' },
-    { key: 'shopify', label: 'Shopify' },
-    { key: 'ebay', label: 'eBay' },
+  const channelTabs: Array<{ key: Channel; label: string; short: string }> = [
+    { key: 'all', label: 'All channels', short: 'All' },
+    { key: 'amazon', label: 'Amazon', short: 'Amazon' },
+    { key: 'shopify', label: 'Shopify', short: 'Shopify' },
+    { key: 'ebay', label: 'eBay', short: 'eBay' },
   ];
 
-  // Pinned under the app header, whose height is measured into
-  // --app-header-h above (it grows when the sync status bar appears, so a
-  // fixed offset would get overlapped). Opaque backgrounds only — rows
-  // scroll underneath this row.
-  const stickyHead =
-    'sticky top-[var(--app-header-h,57px)] z-10 py-3 font-bold ' +
-    // Amber with near-black text rather than white: light text on yellow is
-    // the classic unreadable pairing, and this row has to stay legible while
-    // it sits over scrolling content.
-    'bg-amber-300 text-amber-950 shadow-[0_1px_0_0_theme(colors.amber.500)] ' +
-    'dark:bg-amber-400 dark:text-amber-950 dark:shadow-[0_1px_0_0_theme(colors.amber.600)]';
+  const anyAmazonBusy = amazonLoading || fullSyncLoading;
+  const syncChannels: ChannelSync[] = [
+    {
+      key: 'amazon',
+      name: 'Amazon FBA',
+      connected: true,
+      lastSync: lastSync.amazon,
+      busy: anyAmazonBusy,
+      staleDays: amazonStaleDays,
+      onSync: runAmazonStockRefresh,
+      syncTitle: 'Refresh Amazon stock levels — takes a couple of seconds',
+      secondary: {
+        label: 'Full refresh',
+        busy: fullSyncLoading,
+        title: 'Full Amazon refresh: listings, variation families and inbound shipments. Reuses a listings report from the last few hours when there is one, so it is usually quick. Shift-click to force Amazon to build a brand-new report, which takes several minutes — keep this tab open.',
+        onClick: e => runAmazonSync({ fresh: e.shiftKey }),
+      },
+    },
+    {
+      key: 'shopify',
+      name: 'Shopify',
+      connected: shopifyConnected,
+      installHref: '/api/shopify/install',
+      lastSync: lastSync.shopify,
+      busy: shopifyLoading,
+      onSync: triggerShopifySync,
+      syncTitle: 'Refresh Shopify stock',
+    },
+    {
+      key: 'ebay',
+      name: 'eBay',
+      connected: ebayConnected,
+      installHref: '/api/ebay/install',
+      lastSync: lastSync.ebay,
+      busy: ebayLoading,
+      onSync: triggerEbaySync,
+      syncTitle: 'Refresh eBay stock',
+    },
+  ];
 
-  const syncBtn =
-    'inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-semibold text-white ' +
-    'transition-colors disabled:cursor-not-allowed disabled:opacity-50';
+  const tiles: Array<{ key: StatusFilter; value: number; label: string; sub: string; text: string; bar: string }> = [
+    { key: 'all', value: stats.skus, label: 'All SKUs', sub: plural(stats.products, 'product'), text: 'text-ink', bar: 'bg-kraft' },
+    { key: 'in', value: stats.inStock, label: 'In stock', sub: `Over ${LOW_STOCK_THRESHOLD} units`, text: 'text-ok', bar: 'bg-ok' },
+    { key: 'low', value: stats.low, label: 'Low stock', sub: `1–${LOW_STOCK_THRESHOLD} units`, text: 'text-low', bar: 'bg-low' },
+    { key: 'out', value: stats.out, label: 'Out of stock', sub: 'No units left', text: 'text-out', bar: 'bg-out' },
+  ];
+
+  function clearFilters() {
+    setSearchQuery('');
+    setStatusFilter('all');
+  }
+
+  function sortBy(column: 'name' | 'stock') {
+    if (column === 'name') setSort(sort === 'name-asc' ? 'name-desc' : 'name-asc');
+    else setSort(sort === 'stock-asc' ? 'stock-desc' : 'stock-asc');
+  }
+
+  const emptyMessage = fetching
+    ? null
+    : allGroups.length === 0
+      ? 'No products yet. Run a full Amazon refresh or a Shopify sync to import the catalogue.'
+      : 'Nothing matches these filters.';
+
+  const thBase = 'sticky top-[var(--filters-h,0px)] z-10 border-b border-line bg-raised px-3 py-2.5 align-bottom font-normal';
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950">
-      <header ref={headerRef} className="sticky top-0 z-20 border-b border-slate-200 bg-white/90 backdrop-blur dark:border-slate-800 dark:bg-slate-900/90">
-        <div className="mx-auto flex max-w-6xl items-center justify-between gap-3 px-4 py-3">
-          <div className="flex min-w-0 items-center gap-4">
-            <h1 className="truncate text-sm font-bold tracking-tight text-slate-900 dark:text-slate-100 sm:text-base">
-              Glorious Treats <span className="text-blue-600 dark:text-blue-400">&amp; Chews</span>
-            </h1>
-            <Nav />
+    <DataVersion.Provider value={inventory}>
+    <div className="min-h-screen bg-canvas">
+      <AppHeader
+        actions={
+          <button
+            onClick={() => setShowSettings(true)}
+            className="inline-flex h-9 items-center gap-2 rounded-md px-2.5 text-sm font-semibold text-ink-2 transition-colors hover:bg-raised hover:text-ink"
+          >
+            <IconSettings size={18} />
+            <span className="hidden sm:inline">Settings</span>
+          </button>
+        }
+      />
+
+      <main className="mx-auto max-w-[1320px] px-4 pb-24 pt-5 sm:px-6">
+        <h1 className="sr-only">Inventory</h1>
+
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-stretch">
+          <div className="min-w-0 flex-1">
+            <SyncRail channels={syncChannels} now={now} />
+          </div>
+          <button
+            onClick={() => setShowReceive(true)}
+            className="inline-flex h-11 items-center justify-center gap-2 rounded-lg bg-kraft px-5 text-sm font-semibold text-kraft-ink transition-colors hover:bg-kraft-strong sm:self-end lg:h-auto lg:self-stretch"
+          >
+            <IconPallet size={18} />
+            Receive delivery
+          </button>
+        </div>
+
+        {amazonStaleDays !== null && (
+          <div className="mt-3"><StaleWarning days={amazonStaleDays} /></div>
+        )}
+
+        {/* Sticky on wider screens: overview, filters and sort stay in reach down a long list. */}
+        <div ref={filtersRef} className="z-20 bg-canvas pb-3 pt-4 md:sticky md:top-0">
+          <div
+            role="group"
+            aria-label="Filter by stock status"
+            className="grid grid-cols-2 divide-line-soft overflow-hidden rounded-lg border border-line bg-surface max-sm:[&>*:nth-child(-n+2)]:border-b max-sm:[&>*:nth-child(-n+2)]:border-line-soft max-sm:[&>*:nth-child(odd)]:border-r max-sm:[&>*:nth-child(odd)]:border-line-soft sm:grid-cols-4 sm:divide-x"
+          >
+            {tiles.map(t => {
+              const active = statusFilter === t.key;
+              return (
+                <button
+                  key={t.key}
+                  aria-pressed={active}
+                  onClick={() => setStatusFilter(active && t.key !== 'all' ? 'all' : t.key)}
+                  className={`relative flex items-center gap-3 px-4 py-2.5 text-left transition-colors ${
+                    active ? 'bg-raised' : 'hover:bg-raised/60'
+                  }`}
+                >
+                  <span className={`type-wide min-w-[2.5ch] text-2xl font-semibold leading-none ${t.text}`}>
+                    {fetching ? '–' : count(t.value)}
+                  </span>
+                  <span className="min-w-0">
+                    <span className={`block truncate text-sm font-semibold ${active ? 'text-ink' : 'text-ink-2'}`}>{t.label}</span>
+                    <span className="block truncate text-xs text-ink-3">{t.sub}</span>
+                  </span>
+                  <span aria-hidden className={`absolute inset-x-0 bottom-0 h-0.5 ${active ? t.bar : 'bg-transparent'}`} />
+                </button>
+              );
+            })}
           </div>
 
-          <div className="flex shrink-0 items-center gap-2">
-            {/* Paired with the full-width bar below, which takes over under lg. */}
-            {syncStatus && (
-              <span className="hidden max-w-xs truncate rounded-full bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-700 dark:bg-blue-900/30 dark:text-blue-300 lg:inline">
-                {syncStatus}
-              </span>
-            )}
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <div className="relative min-w-[220px] flex-1">
+              <IconSearch size={16} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-ink-3" />
+              <input
+                ref={searchRef}
+                type="search"
+                placeholder="Search product, variation or SKU"
+                aria-label="Search products"
+                className="h-9 w-full rounded-md border border-line bg-surface pl-9 pr-9 text-sm text-ink outline-none transition-colors placeholder:text-ink-3 focus:border-kraft focus:shadow-[0_0_0_1px_var(--kraft)] [&::-webkit-search-cancel-button]:hidden"
+                value={searchQuery}
+                onChange={e => setSearchQuery(e.target.value)}
+                onKeyDown={e => { if (e.key === 'Escape') setSearchQuery(''); }}
+              />
+              {searchQuery ? (
+                <button
+                  onClick={() => { setSearchQuery(''); searchRef.current?.focus(); }}
+                  className="absolute right-1.5 top-1/2 grid h-6 w-6 -translate-y-1/2 place-items-center rounded text-ink-3 hover:text-ink"
+                  aria-label="Clear search"
+                >
+                  <IconX size={14} />
+                </button>
+              ) : (
+                <kbd className="pointer-events-none absolute right-2.5 top-1/2 hidden -translate-y-1/2 rounded border border-line px-1.5 text-[11px] text-ink-3 md:block">/</kbd>
+              )}
+            </div>
 
-            {showAmazonSync && (
+            <div role="group" aria-label="Listed on" className="flex h-9 items-center rounded-md border border-line bg-surface p-0.5">
+              {channelTabs.map(tab => (
+                <button
+                  key={tab.key}
+                  aria-pressed={channel === tab.key}
+                  onClick={() => setChannel(tab.key)}
+                  className={`h-full rounded px-2.5 text-[13px] font-semibold transition-colors ${
+                    channel === tab.key ? 'bg-raised text-ink shadow-[inset_0_0_0_1px_var(--line)]' : 'text-ink-2 hover:text-ink'
+                  }`}
+                >
+                  <span className="hidden md:inline">{tab.label}</span>
+                  <span className="md:hidden">{tab.short}</span>
+                </button>
+              ))}
+            </div>
+
+            <label className="relative flex h-9 items-center rounded-md border border-line bg-surface pl-2.5 text-[13px] text-ink-2 focus-within:border-kraft focus-within:shadow-[0_0_0_1px_var(--kraft)]">
+              <span className="mr-1.5 hidden sm:inline">Sort</span>
+              <select
+                value={sort}
+                onChange={e => setSort(e.target.value as SortKey)}
+                className="h-full appearance-none bg-transparent pr-7 font-semibold text-ink outline-none"
+                aria-label="Sort products"
+              >
+                {SORTS.map(s => <option key={s.key} value={s.key}>{s.label}</option>)}
+              </select>
+              <IconSortDesc size={14} className="pointer-events-none absolute right-2 text-ink-3" />
+            </label>
+
+            <button
+              onClick={() => setExpanded(allExpanded ? new Set() : new Set(families.map(g => g.key)))}
+              disabled={filtering || families.length === 0}
+              title={filtering ? 'Matching variations are already shown while a search or status filter is on' : undefined}
+              className="inline-flex h-9 items-center gap-1.5 rounded-md border border-line bg-surface px-2.5 text-[13px] font-semibold text-ink-2 transition-colors hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {allExpanded ? <IconCollapse size={15} /> : <IconExpand size={15} />}
+              {allExpanded ? 'Collapse all' : 'Expand all'}
+            </button>
+          </div>
+        </div>
+
+        {channel === 'ebay' && !ebayConnected && !fetching && (
+          <ConnectCallout name="eBay" href="/api/ebay/install" text="Authorise eBay to pull listing quantities into the eBay column." />
+        )}
+        {channel === 'shopify' && !shopifyConnected && !fetching && (
+          <ConnectCallout name="Shopify" href="/api/shopify/install" text="Connect your store to sync stock and group variants automatically." />
+        )}
+
+        <div className="mb-2 hidden items-center justify-between gap-4 text-[13px] text-ink-2 md:flex">
+          <p aria-live="polite">
+            {fetching ? 'Loading inventory…' : (
               <>
-                <button
-                  onClick={runAmazonStockRefresh}
-                  disabled={amazonLoading || fullSyncLoading}
-                  className={`${syncBtn} bg-orange-600 hover:bg-orange-700`}
-                  title="Refresh Amazon stock levels — takes a couple of seconds"
-                >
-                  {amazonLoading
-                    ? <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-white/30 border-t-white" />
-                    : <span aria-hidden>⟳</span>}
-                  <span className="hidden sm:inline">Amazon</span>
-                </button>
-
-                <button
-                  onClick={e => runAmazonSync({ fresh: e.shiftKey })}
-                  disabled={amazonLoading || fullSyncLoading}
-                  className={
-                    `${syncBtn} !text-slate-600 dark:!text-slate-300 ` +
-                    'border border-slate-300 bg-transparent hover:bg-slate-100 ' +
-                    'dark:border-slate-700 dark:hover:bg-slate-800'
-                  }
-                  title="Full Amazon refresh: listings, variation families and inbound shipments. Reuses a listings report from the last few hours when there is one, so it is usually quick. Shift-click to force Amazon to build a brand-new report, which takes several minutes — keep this tab open."
-                >
-                  {fullSyncLoading
-                    ? <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-slate-400/30 border-t-slate-500" />
-                    : <span aria-hidden>⤓</span>}
-                  <span className="hidden md:inline">Full</span>
-                </button>
+                Showing {plural(groups.length, 'product')}
+                {filtering && <> of {count(allGroups.length)}</>}
+                {filtering && (
+                  <button onClick={clearFilters} className="ml-3 font-semibold text-kraft hover:underline">
+                    Clear filters
+                  </button>
+                )}
               </>
             )}
-
-            {showShopify && (shopifyConnected ? (
-              <button
-                onClick={triggerShopifySync}
-                disabled={shopifyLoading}
-                className={`${syncBtn} bg-emerald-600 hover:bg-emerald-700`}
-                title="Refresh Shopify stock"
-              >
-                {shopifyLoading
-                  ? <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-white/30 border-t-white" />
-                  : <span aria-hidden>⟳</span>}
-                <span className="hidden sm:inline">Shopify</span>
-              </button>
-            ) : (
-              <a href="/api/shopify/install" className={`${syncBtn} bg-emerald-600 hover:bg-emerald-700`}>
-                <span className="hidden sm:inline">Connect Shopify</span>
-                <span className="sm:hidden">Shopify</span>
-              </a>
-            ))}
-
-            {showEbay && (ebayConnected ? (
-              <button
-                onClick={triggerEbaySync}
-                disabled={ebayLoading}
-                className={`${syncBtn} bg-sky-600 hover:bg-sky-700`}
-                title="Refresh eBay stock"
-              >
-                {ebayLoading
-                  ? <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-white/30 border-t-white" />
-                  : <span aria-hidden>⟳</span>}
-                <span className="hidden sm:inline">eBay</span>
-              </button>
-            ) : (
-              <a href="/api/ebay/install" className={`${syncBtn} bg-sky-600 hover:bg-sky-700`}>
-                <span className="hidden sm:inline">Connect eBay</span>
-                <span className="sm:hidden">eBay</span>
-              </a>
-            ))}
-
-            <ThemeToggle />
-            <button
-              onClick={() => signOut()}
-              className="rounded-lg p-2 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-slate-800 dark:hover:text-slate-300"
-              title="Sign out"
-            >
-              <svg className="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" />
-              </svg>
-            </button>
-          </div>
+          </p>
+          <p className="flex items-center gap-1.5 text-ink-3">
+            <IconPencil size={13} className="text-kraft" />
+            DEPO: type a count or use <kbd className="rounded border border-line px-1 text-[11px]">↑</kbd>
+            <kbd className="rounded border border-line px-1 text-[11px]">↓</kbd>
+            (Shift for 10). <kbd className="rounded border border-line px-1 text-[11px]">Enter</kbd> saves and moves down.
+          </p>
         </div>
 
-        {syncStatus && (
-          <div className="bg-blue-50 px-4 py-1.5 text-center text-xs font-medium text-blue-700 dark:bg-blue-900/30 dark:text-blue-300 lg:hidden">
-            {syncStatus}
-          </div>
-        )}
-      </header>
-
-      <main className="mx-auto max-w-6xl space-y-4 px-4 py-5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5 dark:border-slate-800 dark:bg-slate-900">
-            {channelTabs.map(tab => (
-              <button
-                key={tab.key}
-                onClick={() => { setChannel(tab.key); setStatusFilter('all'); }}
-                className={`rounded-md px-3 py-1.5 text-sm font-semibold transition-colors ${
-                  channel === tab.key
-                    ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
-                    : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </div>
-
-          <div className="flex items-center gap-3">
-            <button
-              onClick={() => setShowReceive(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-semibold text-slate-700 transition-colors hover:border-slate-400 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-            >
-              <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
-              </svg>
-              Bulk order received
-            </button>
-          </div>
-
-          {lastSync && (
-            <p className="text-xs text-slate-400 dark:text-slate-500">
-              Last {channel === 'shopify' ? 'Shopify' : 'Amazon'} sync{' '}
-              {lastSync.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })} at{' '}
-              {lastSync.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}
-            </p>
-          )}
-        </div>
-
-        {channel === 'ebay' && !ebayConnected && (
-          <div className="rounded-xl border border-sky-200 bg-sky-50 p-5 text-center dark:border-sky-800 dark:bg-sky-900/20">
-            <p className="font-semibold text-sky-800 dark:text-sky-300">eBay is not connected</p>
-            <p className="mt-1 text-sm text-sky-700 dark:text-sky-400">
-              Authorise eBay to pull listing quantities into the eBay column.
-            </p>
-            <a href="/api/ebay/install" className="mt-3 inline-block rounded-lg bg-sky-600 px-4 py-2 text-sm font-semibold text-white hover:bg-sky-700">
-              Connect eBay
-            </a>
-          </div>
-        )}
-
-        {channel === 'shopify' && !shopifyConnected && (
-          <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-5 text-center dark:border-emerald-800 dark:bg-emerald-900/20">
-            <p className="font-semibold text-emerald-800 dark:text-emerald-300">Shopify is not connected</p>
-            <p className="mt-1 text-sm text-emerald-700 dark:text-emerald-400">
-              Connect your store to sync stock and group variants automatically.
-            </p>
-            <a href="/api/shopify/install" className="mt-3 inline-block rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700">
-              Connect Shopify
-            </a>
-          </div>
-        )}
-
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-          <StatTile label="Products" value={stats.total} sub={`${stats.variants} SKUs`} tone="all" active={statusFilter === 'all'} onClick={() => setStatusFilter('all')} />
-          <StatTile label="In stock" value={stats.inStock} tone="in" active={statusFilter === 'in'} onClick={() => setStatusFilter('in')} />
-          <StatTile label="Low stock" value={stats.low} sub={`≤ ${LOW_STOCK_THRESHOLD} units`} tone="low" active={statusFilter === 'low'} onClick={() => setStatusFilter('low')} />
-          <StatTile label="Out of stock" value={stats.out} tone="out" active={statusFilter === 'out'} onClick={() => setStatusFilter('out')} />
-        </div>
-
-        <div className="relative">
-          <svg className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
-          </svg>
-          <input
-            type="search"
-            placeholder="Search product, variant or SKU…"
-            className="w-full rounded-lg border border-slate-200 bg-white py-2.5 pl-10 pr-4 text-sm text-slate-900 outline-none transition-all placeholder:text-slate-400 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/30 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100 dark:placeholder:text-slate-500"
-            value={searchQuery}
-            onChange={e => setSearchQuery(e.target.value)}
-          />
-        </div>
-
-        {/* Desktop grid */}
-        <div className="hidden overflow-clip rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 md:block">
-          <table className="w-full">
+        {/* Desktop table */}
+        <div className="hidden overflow-clip rounded-lg border border-line bg-surface md:block">
+          <table className="w-full border-separate border-spacing-0">
             <thead>
-              <tr className="text-[11px] uppercase tracking-wider text-slate-600 dark:text-slate-300">
-                <th className={`${stickyHead} px-4 text-left`}>Product</th>
-                <th className={`${stickyHead} px-3 text-right`}>FBA</th>
-                <th className={`${stickyHead} px-3 text-center`}>Depo</th>
-                {showShopify && <th className={`${stickyHead} px-3 text-right`}>Shopify</th>}
-                {showEbay && <th className={`${stickyHead} px-3 text-right`}>eBay</th>}
-                <th className={`${stickyHead} px-3 text-right`}>Total</th>
-                <th className={`${stickyHead} px-4 text-left`}>Status</th>
+              <tr className="text-left">
+                <th className={`${thBase} pl-4`}>
+                  <SortHeader label="Product" caption="Name and SKU" active={sort.startsWith('name')} dir={sort === 'name-desc' ? 'desc' : 'asc'} onClick={() => sortBy('name')} />
+                </th>
+                <th className={`${thBase} w-[100px] text-right`}><ColHead label="FBA" caption="from Amazon" /></th>
+                <th className={`${thBase} depo-band w-[188px] !border-b-2 !border-b-kraft pr-4 text-right`}>
+                  <span className="flex items-center justify-end gap-1.5 text-[13px] font-semibold text-kraft">
+                    <IconPencil size={13} /> DEPO
+                  </span>
+                  <span className="block text-[11.5px] text-ink-3">warehouse, editable</span>
+                </th>
+                {showShopify && <th className={`${thBase} w-[96px] text-right`}><ColHead label="Shopify" caption="from Shopify" /></th>}
+                {showEbay && <th className={`${thBase} w-[88px] text-right`}><ColHead label="eBay" caption="from eBay" /></th>}
+                <th className={`${thBase} w-[104px] text-right`}>
+                  <SortHeader label="Total" caption="FBA + DEPO" align="right" active={sort.startsWith('stock')} dir={sort === 'stock-desc' ? 'desc' : 'asc'} onClick={() => sortBy('stock')} />
+                </th>
+                <th className={`${thBase} w-[112px] pr-4`}><ColHead label="Status" caption="per SKU" /></th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {groups.map(group => {
-                const single = group.items.length === 1;
-                const open = openKeys.has(group.key);
-                return (
-                  <GroupRows
-                    key={group.key}
-                    group={group}
-                    single={single}
-                    open={open}
-                    channel={channel}
-                    showShopify={showShopify}
-                    showEbay={showEbay}
-                    onToggle={toggle}
-                    onStock={applyStock}
-                    onRenamed={applyGroupName}
-                  />
-                );
-              })}
+            <tbody>
+              {groups.map(group => (
+                <GroupRows
+                  key={group.key}
+                  group={group}
+                  family={(familySize.get(group.key) || 1) > 1}
+                  familySize={familySize.get(group.key) || group.items.length}
+                  open={filtering || expanded.has(group.key)}
+                  showShopify={showShopify}
+                  showEbay={showEbay}
+                  onToggle={toggle}
+                  onStock={applyStock}
+                  onRenamed={applyGroupName}
+                />
+              ))}
               {groups.length === 0 && (
                 <tr>
-                  <td colSpan={colSpan} className="px-4 py-14 text-center text-sm text-slate-400 dark:text-slate-500">
-                    {fetching ? 'Loading inventory…'
-                      : allGroups.length === 0 ? 'No products yet — run a sync to import your catalogue.'
-                      : 'Nothing matches those filters.'}
+                  <td colSpan={colSpan} className="px-4 py-16 text-center">
+                    {fetching ? (
+                      <span className="inline-flex items-center gap-2 text-sm text-ink-2"><Spinner /> Loading inventory…</span>
+                    ) : (
+                      <EmptyState message={emptyMessage!} onClear={filtering ? clearFilters : undefined} />
+                    )}
                   </td>
                 </tr>
               )}
@@ -669,119 +786,41 @@ export default function InventoryDashboard() {
           sticky header on the desktop table.
         */}
         <div className="space-y-2.5 md:hidden">
-          {groups.map(group => {
-            const open = openKeys.has(group.key);
-            const single = group.items.length === 1;
-            return (
-              <div key={group.key} className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-                <button
-                  onClick={() => !single && toggle(group.key)}
-                  className="flex w-full items-start justify-between gap-3 p-3.5 text-left"
-                >
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">{group.name}</p>
-                    <p className="mt-0.5 text-xs text-slate-400 dark:text-slate-500">
-                      {single ? group.items[0].sku : `${group.items.length} variations`}
-                      {group.outCount > 0 && <span className="ml-1.5 text-red-500">· {group.outCount} out</span>}
-                      {group.lowCount > 0 && <span className="ml-1.5 text-amber-500">· {group.lowCount} low</span>}
-                    </p>
-                  </div>
-                  <div className="shrink-0 text-right">
-                    <p className="tnum text-xl font-bold text-slate-900 dark:text-slate-100">{group.total}</p>
-                    <StatusPill status={group.status} />
-                  </div>
-                </button>
-
-                <MetricStrip
-                  fba={group.fba}
-                  shop={group.shop}
-                  shopify={group.shopify}
-                  ebay={group.ebay}
-                  showShopify={showShopify}
-                  showEbay={showEbay}
-                />
-
-                {single ? (
-                  <div className="border-t border-slate-100 px-3.5 py-2.5 dark:border-slate-800">
-                    <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
-                      Set shop stock
-                    </p>
-                    <StockAdjuster block sku={group.items[0].sku} value={group.items[0].shop_stock || 0} onChange={applyStock} />
-                  </div>
-                ) : open && (
-                  <div className="divide-y divide-slate-100 border-t border-slate-100 dark:divide-slate-800 dark:border-slate-800">
-                    {group.items.map(item => (
-                      <div key={item.sku} className="px-3.5 py-3">
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <p className="truncate text-sm font-medium text-slate-700 dark:text-slate-300">
-                              {item.variant_label || item.sku}
-                            </p>
-                            <p className="truncate font-mono text-[11px] text-slate-400 dark:text-slate-500">{item.sku}</p>
-                          </div>
-                          <div className="shrink-0 text-right">
-                            <p className="tnum text-sm font-bold text-slate-900 dark:text-slate-100">
-                              {totalStock(item)}
-                            </p>
-                            <StatusPill status={statusOf(totalStock(item))} />
-                          </div>
-                        </div>
-
-                        <MetricStrip
-                          bare
-                          fba={item.fba_quantity || 0}
-                          shop={item.shop_stock || 0}
-                          shopify={item.shopify_quantity || 0}
-                          ebay={item.ebay_quantity || 0}
-                          showShopify={showShopify}
-                          showEbay={showEbay}
-                        />
-
-                        <div className="mt-2.5">
-                          <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
-                            Set shop stock
-                          </p>
-                          <StockAdjuster block sku={item.sku} value={item.shop_stock || 0} onChange={applyStock} />
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-          {groups.length === 0 && (
-            <p className="py-14 text-center text-sm text-slate-400 dark:text-slate-500">
-              {fetching ? 'Loading inventory…' : 'Nothing matches those filters.'}
-            </p>
-          )}
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-            <input
-              type="checkbox"
-              checked={deductAmazon}
-              onChange={e => saveDeduction(e.target.checked)}
-              className="h-3.5 w-3.5 rounded border-slate-300 accent-blue-600 dark:border-slate-600"
+          {groups.map(group => (
+            <MobileCard
+              key={group.key}
+              group={group}
+              family={(familySize.get(group.key) || 1) > 1}
+              open={filtering || expanded.has(group.key)}
+              showShopify={showShopify}
+              showEbay={showEbay}
+              onToggle={toggle}
+              onStock={applyStock}
             />
-            Deduct shop stock when stock is sent to Amazon
-          </label>
-
-          {showEbay && ebayConnected && (
-            <button onClick={disconnectEbay} className="text-xs text-slate-400 transition-colors hover:text-red-500">
-              Disconnect eBay
-            </button>
-          )}
-
-          {showShopify && shopifyConnected && (
-            <button onClick={disconnectShopify} className="text-xs text-slate-400 transition-colors hover:text-red-500">
-              Disconnect Shopify
-            </button>
+          ))}
+          {groups.length === 0 && (
+            <div className="py-14 text-center">
+              {fetching
+                ? <span className="inline-flex items-center gap-2 text-sm text-ink-2"><Spinner /> Loading inventory…</span>
+                : <EmptyState message={emptyMessage!} onClear={filtering ? clearFilters : undefined} />}
+            </div>
           )}
         </div>
-
       </main>
+
+      <Toast notice={notice} onDismiss={() => setNotice(null)} />
+
+      <SettingsDialog
+        open={showSettings}
+        onClose={() => setShowSettings(false)}
+        deductAmazon={deductAmazon}
+        onDeductAmazon={saveDeduction}
+        connections={[
+          { key: 'amazon', name: 'Amazon', connected: true, lastSync: lastSync.amazon },
+          { key: 'shopify', name: 'Shopify', connected: shopifyConnected, lastSync: lastSync.shopify, installHref: '/api/shopify/install', onDisconnect: disconnectShopify },
+          { key: 'ebay', name: 'eBay', connected: ebayConnected, lastSync: lastSync.ebay, installHref: '/api/ebay/install', onDisconnect: disconnectEbay },
+        ]}
+      />
 
       {showReceive && (
         <BulkReceiveModal
@@ -795,6 +834,242 @@ export default function InventoryDashboard() {
         />
       )}
     </div>
+    </DataVersion.Provider>
+  );
+}
+
+function ColHead({ label, caption }: { label: string; caption: string }) {
+  return (
+    <>
+      <span className="block text-[13px] font-semibold text-ink">{label}</span>
+      <span className="block whitespace-nowrap text-[11.5px] text-ink-3">{caption}</span>
+    </>
+  );
+}
+
+function SortHeader({ label, caption, active, dir, onClick, align = 'left' }: {
+  label: string; caption: string; active: boolean; dir: 'asc' | 'desc';
+  onClick: () => void; align?: 'left' | 'right';
+}) {
+  const Arrow = dir === 'asc' ? IconSortAsc : IconSortDesc;
+  return (
+    <button
+      onClick={onClick}
+      aria-label={`Sort by ${label.toLowerCase()}`}
+      className={`group/sort -my-1 inline-block rounded px-1 py-1 ${align === 'right' ? '-mr-1 text-right' : '-ml-1 text-left'}`}
+    >
+      <span className={`flex items-center gap-1 text-[13px] font-semibold ${align === 'right' ? 'justify-end' : ''} ${active ? 'text-kraft' : 'text-ink group-hover/sort:text-kraft'}`}>
+        {label}
+        <Arrow size={13} className={active ? '' : 'opacity-0 group-hover/sort:opacity-60'} />
+      </span>
+      <span className="block whitespace-nowrap text-[11.5px] font-normal text-ink-3">{caption}</span>
+    </button>
+  );
+}
+
+function EmptyState({ message, onClear }: { message: string; onClear?: () => void }) {
+  return (
+    <div className="space-y-3">
+      <p className="text-sm text-ink-2">{message}</p>
+      {onClear && (
+        <button
+          onClick={onClear}
+          className="rounded-md border border-line bg-raised px-3 py-1.5 text-sm font-semibold text-ink hover:border-kraft"
+        >
+          Clear filters
+        </button>
+      )}
+    </div>
+  );
+}
+
+function ConnectCallout({ name, href, text }: { name: string; href: string; text: string }) {
+  return (
+    <div className="mb-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-dashed border-line bg-surface px-4 py-3">
+      <div>
+        <p className="text-sm font-semibold text-ink">{name} is not connected</p>
+        <p className="mt-0.5 text-sm text-ink-2">{text}</p>
+      </div>
+      <a href={href} className="rounded-md bg-kraft px-3.5 py-2 text-sm font-semibold text-kraft-ink hover:bg-kraft-strong">
+        Connect {name}
+      </a>
+    </div>
+  );
+}
+
+/**
+ * An eBay quantity, marked when it is a sum across more than one listing.
+ *
+ * eBay treats each listing as an independent stock pool and will sell from
+ * all of them, so two listings of 40 mean it is prepared to ship 80 of stock
+ * that may only exist once. The number stays truthful about that exposure;
+ * the marker stops it reading as a single healthy figure.
+ */
+function EbayQty({ value, listings }: { value: number; listings: number }) {
+  if (listings <= 1) return <Num value={value} />;
+  return (
+    <span
+      className="inline-flex items-center gap-1 rounded bg-[color-mix(in_oklab,var(--low)_14%,transparent)] px-1.5"
+      title={`Across ${listings} separate eBay listings. eBay can sell from each independently, so it may oversell.`}
+    >
+      <span className="text-sm font-semibold text-low">{count(value)}</span>
+      <span aria-hidden className="text-[11px] text-low">⚠</span>
+      <span className="sr-only">on {listings} eBay listings</span>
+    </span>
+  );
+}
+
+/** Group-level DEPO sum, laid out to line up with the editable cells below it. */
+function DepoSum({ value }: { value: number }) {
+  return (
+    <span className="inline-flex items-center justify-end gap-1.5" title="Sum of the variations’ DEPO stock — edit each variation">
+      <span className={`w-[106px] text-center text-sm font-semibold ${value === 0 ? 'text-ink-3' : 'text-ink'}`}>
+        <Flash value={value} />
+      </span>
+      <span className="w-[52px]" />
+    </span>
+  );
+}
+
+function TotalCell({ total, strong }: { total: number; strong?: boolean }) {
+  const s = statusOf(total);
+  const color = s === 'out' ? 'text-out' : s === 'low' ? 'text-low' : 'text-ink';
+  return (
+    <span className={`text-sm ${strong ? 'font-bold' : 'font-semibold'} ${color}`}>
+      <Flash value={total} />
+    </span>
+  );
+}
+
+function GroupRows({ group, family, familySize, open, showShopify, showEbay, onToggle, onStock, onRenamed }: {
+  group: ProductGroup;
+  /** More than one variation exists, even if a filter currently shows fewer. */
+  family: boolean;
+  familySize: number;
+  open: boolean;
+  showShopify: boolean;
+  showEbay: boolean;
+  onToggle: (key: string) => void;
+  onStock: (sku: string, next: number) => void;
+  onRenamed: (key: string, name: string, isOverride: boolean) => void;
+}) {
+  const only = group.items[0];
+  const td = 'border-b border-line-soft px-3';
+  const partial = group.items.length < familySize;
+
+  return (
+    <>
+      <tr className={`transition-colors hover:bg-raised/50 ${open && family ? 'bg-raised/40' : ''}`}>
+        <td className={`${td} py-2.5 pl-4`}>
+          <div className="flex items-center gap-2">
+            {family ? (
+              <button
+                onClick={() => onToggle(group.key)}
+                className="-ml-1 grid h-7 w-7 shrink-0 place-items-center rounded text-ink-2 transition-colors hover:bg-raised hover:text-ink"
+                aria-expanded={open}
+                aria-label={`${open ? 'Collapse' : 'Expand'} ${group.name}`}
+              >
+                <IconChevron size={15} className={`transition-transform ${open ? 'rotate-90' : ''}`} />
+              </button>
+            ) : (
+              <span className="w-6 shrink-0" />
+            )}
+
+            <div className="min-w-0">
+              <GroupNameEditor
+                groupKey={group.key}
+                name={group.name}
+                isOverride={group.nameIsOverride}
+                onSaved={onRenamed}
+              />
+              <p className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-ink-2">
+                {family ? (
+                  <>
+                    <span>{partial ? `${group.items.length} of ${familySize} variations` : `${familySize} variations`}</span>
+                    {group.outCount > 0 && <Chip tone="out">{group.outCount} out</Chip>}
+                    {group.lowCount > 0 && <Chip tone="low">{group.lowCount} low</Chip>}
+                  </>
+                ) : (
+                  <>
+                    <span className="code">{only.sku}</span>
+                    {only.fba_inbound > 0 && <InTransit units={only.fba_inbound} />}
+                  </>
+                )}
+              </p>
+            </div>
+          </div>
+        </td>
+
+        <td className={`${td} text-right`}><Num value={group.fba} /></td>
+        <td className={`${td} depo-band pr-4 text-right`}>
+          {family
+            ? <DepoSum value={group.shop} />
+            : <StockAdjuster sku={only.sku} label={group.name} value={only.shop_stock || 0} onChange={onStock} />}
+        </td>
+        {showShopify && <td className={`${td} text-right`}><Num value={group.shopify} /></td>}
+        {showEbay && (
+          <td className={`${td} text-right`}>
+            <EbayQty value={group.ebay} listings={group.ebayDuplicates > 0 ? 2 : 1} />
+          </td>
+        )}
+        <td className={`${td} text-right`}><TotalCell total={group.total} strong /></td>
+        <td className={`${td} pr-4`}><StatusPill status={group.status} /></td>
+      </tr>
+
+      {family && open && group.items.map((item, idx) => {
+        const total = totalStock(item);
+        const last = idx === group.items.length - 1;
+        return (
+          <tr key={item.sku} className="bg-sunken/50 transition-colors hover:bg-raised/40">
+            <td className={`${td} relative py-2 pl-[52px]`}>
+              {/* Tree rule tying each variation to its product row. */}
+              <span aria-hidden className={`absolute left-[29px] top-0 w-px bg-line ${last ? 'h-1/2' : 'h-full'}`} />
+              <span aria-hidden className="absolute left-[29px] top-1/2 h-px w-3 bg-line" />
+              <p className="truncate text-sm font-medium text-ink">
+                {item.variant_label || <span className="italic text-ink-3">Unlabelled</span>}
+              </p>
+              <p className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-ink-2">
+                <span className="code">{item.sku}</span>
+                {item.fba_inbound > 0 && <InTransit units={item.fba_inbound} />}
+              </p>
+            </td>
+            <td className={`${td} text-right`}><Num value={item.fba_quantity || 0} /></td>
+            <td className={`${td} depo-band pr-4 text-right`}>
+              <StockAdjuster
+                sku={item.sku}
+                label={`${group.name} ${item.variant_label || ''}`.trim()}
+                value={item.shop_stock || 0}
+                onChange={onStock}
+              />
+            </td>
+            {showShopify && <td className={`${td} text-right`}><Num value={item.shopify_quantity || 0} /></td>}
+            {showEbay && (
+              <td className={`${td} text-right`}>
+                <EbayQty value={item.ebay_quantity || 0} listings={item.ebay_listing_count || 0} />
+              </td>
+            )}
+            <td className={`${td} text-right`}><TotalCell total={total} /></td>
+            <td className={`${td} pr-4`}><StatusPill status={statusOf(total)} /></td>
+          </tr>
+        );
+      })}
+    </>
+  );
+}
+
+function Chip({ tone, children }: { tone: 'out' | 'low'; children: React.ReactNode }) {
+  return (
+    <span className={`rounded px-1.5 py-px text-[11px] font-semibold ${STATUS_STYLES[tone].text} ${STATUS_STYLES[tone].tint}`}>
+      {children}
+    </span>
+  );
+}
+
+function InTransit({ units }: { units: number }) {
+  return (
+    <span className="font-semibold text-transfer" title="Units in transit to an Amazon fulfilment centre">
+      ↗ {count(units)} in transit to FBA
+    </span>
   );
 }
 
@@ -806,67 +1081,31 @@ export default function InventoryDashboard() {
  * rotating the phone. Each figure gets its own labelled cell here, sized to
  * stay on one line in iPhone portrait even with four channels shown.
  */
-/**
- * An eBay quantity, marked when it is a sum across more than one listing.
- *
- * eBay treats each listing as an independent stock pool and will sell from
- * all of them, so two listings of 40 mean it is prepared to ship 80 of stock
- * that may only exist once. The number stays truthful about that exposure;
- * the marker stops it reading as a single healthy figure.
- */
-function EbayQty({ value, listings }: { value: number; listings: number }) {
-  if (listings <= 1) return <Num value={value} muted />;
-  return (
-    <span
-      className="inline-flex items-center gap-1"
-      title={`Across ${listings} separate eBay listings. eBay can sell from each independently, so it may oversell.`}
-    >
-      <span className="tnum text-sm font-semibold text-amber-600 dark:text-amber-400">{value}</span>
-      <span aria-hidden className="text-[11px] text-amber-500">⚠</span>
-      <span className="sr-only">on {listings} eBay listings</span>
-    </span>
-  );
-}
-
-function MetricStrip({ fba, shop, shopify, ebay, showShopify, showEbay, bare = false }: {
+function MetricStrip({ fba, shop, shopify, ebay, showShopify, showEbay }: {
   fba: number;
   shop: number;
   shopify: number;
   ebay: number;
   showShopify: boolean;
   showEbay: boolean;
-  /** Inside a variant row, where the card already provides its own border. */
-  bare?: boolean;
 }) {
-  const cells: Array<{ label: string; value: number; strong?: boolean }> = [
+  const cells: Array<{ label: string; value: number; depo?: boolean }> = [
     { label: 'FBA', value: fba },
-    { label: 'Shop', value: shop, strong: true },
+    { label: 'DEPO', value: shop, depo: true },
   ];
   if (showShopify) cells.push({ label: 'Shopify', value: shopify });
   if (showEbay) cells.push({ label: 'eBay', value: ebay });
 
   return (
     <div
-      className={
-        bare
-          ? 'mt-2.5 grid gap-1 rounded-lg bg-slate-50 p-1.5 dark:bg-slate-800/50'
-          : 'grid gap-1 border-t border-slate-100 bg-slate-50/60 p-2 dark:border-slate-800 dark:bg-slate-800/30'
-      }
+      className="grid divide-x divide-line-soft border-t border-line-soft"
       style={{ gridTemplateColumns: `repeat(${cells.length}, minmax(0, 1fr))` }}
     >
       {cells.map(cell => (
-        <div key={cell.label} className="min-w-0 text-center">
-          <p className="truncate text-[10px] font-semibold uppercase tracking-wide text-slate-400 dark:text-slate-500">
-            {cell.label}
-          </p>
-          <p className={`tnum truncate text-sm font-bold ${
-            cell.value === 0
-              ? 'text-slate-300 dark:text-slate-600'
-              : cell.strong
-                ? 'text-slate-900 dark:text-slate-100'
-                : 'text-slate-600 dark:text-slate-300'
-          }`}>
-            {cell.value}
+        <div key={cell.label} className={`min-w-0 px-1 py-2 text-center ${cell.depo ? 'depo-band' : ''}`}>
+          <p className={`truncate text-[11px] font-semibold ${cell.depo ? 'text-kraft' : 'text-ink-3'}`}>{cell.label}</p>
+          <p className={`truncate text-sm font-semibold ${cell.value === 0 ? 'text-ink-3' : cell.depo ? 'text-ink' : 'text-ink-2'}`}>
+            {count(cell.value)}
           </p>
         </div>
       ))}
@@ -874,128 +1113,89 @@ function MetricStrip({ fba, shop, shopify, ebay, showShopify, showEbay, bare = f
   );
 }
 
-function GroupRows({ group, single, open, showShopify, showEbay, onToggle, onStock, onRenamed }: {
+function MobileCard({ group, family, open, showShopify, showEbay, onToggle, onStock }: {
   group: ProductGroup;
-  single: boolean;
+  family: boolean;
   open: boolean;
-  channel: Channel;
   showShopify: boolean;
   showEbay: boolean;
   onToggle: (key: string) => void;
   onStock: (sku: string, next: number) => void;
-  onRenamed: (key: string, name: string, isOverride: boolean) => void;
 }) {
   const only = group.items[0];
-
   return (
-    <>
-      <tr
-        className={`transition-colors hover:bg-slate-50 dark:hover:bg-slate-800/40 ${
-          open && !single ? 'bg-slate-50/60 dark:bg-slate-800/30' : ''
-        }`}
+    <div className="overflow-hidden rounded-lg border border-line bg-surface">
+      <button
+        onClick={() => family && onToggle(group.key)}
+        aria-expanded={family ? open : undefined}
+        className="flex w-full items-start justify-between gap-3 p-3.5 text-left"
       >
-        <td className="px-4 py-2.5">
-          <div className="flex items-center gap-2">
-            {single ? (
-              <span className="w-4" />
-            ) : (
-              <button
-                onClick={() => onToggle(group.key)}
-                className="grid h-4 w-4 place-items-center text-slate-400 transition-transform hover:text-slate-700 dark:hover:text-slate-200"
-                aria-expanded={open}
-                aria-label={`${open ? 'Collapse' : 'Expand'} ${group.name}`}
-              >
-                <svg className={`h-3.5 w-3.5 transition-transform ${open ? 'rotate-90' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M9 5l7 7-7 7" />
-                </svg>
-              </button>
-            )}
-
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <GroupNameEditor
-                  groupKey={group.key}
-                  name={group.name}
-                  isOverride={group.nameIsOverride}
-                  onSaved={onRenamed}
-                />
-                {!single && (
-                  <span className="shrink-0 rounded-full bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-slate-500 dark:bg-slate-800 dark:text-slate-400">
-                    {group.items.length}
-                  </span>
-                )}
-              </div>
-              <p className="mt-0.5 truncate font-mono text-[11px] text-slate-400 dark:text-slate-500">
-                {single ? only.sku : (
-                  <>
-                    {group.items.length} variations
-                    {group.outCount > 0 && <span className="ml-1.5 font-sans font-semibold text-red-500">{group.outCount} out</span>}
-                    {group.lowCount > 0 && <span className="ml-1.5 font-sans font-semibold text-amber-500">{group.lowCount} low</span>}
-                  </>
-                )}
-              </p>
-            </div>
+        <div className="flex min-w-0 flex-1 gap-2">
+          {family && <IconChevron size={15} className={`mt-0.5 shrink-0 text-ink-2 transition-transform ${open ? 'rotate-90' : ''}`} />}
+          <div className="min-w-0">
+            <p className="truncate text-sm font-semibold text-ink">{group.name}</p>
+            <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-ink-2">
+              {family ? <span>{group.items.length} variations</span> : <span className="code">{only.sku}</span>}
+              {group.outCount > 0 && family && <Chip tone="out">{group.outCount} out</Chip>}
+              {group.lowCount > 0 && family && <Chip tone="low">{group.lowCount} low</Chip>}
+            </p>
           </div>
-        </td>
+        </div>
+        <div className="shrink-0 text-right">
+          <p className="type-wide text-xl font-semibold leading-none"><TotalCell total={group.total} strong /></p>
+          <div className="mt-1.5"><StatusPill status={group.status} /></div>
+        </div>
+      </button>
 
-        <td className="px-3 py-2.5 text-right"><Num value={group.fba} muted /></td>
-        <td className="px-3 py-2.5 text-center">
-          {single
-            ? <StockAdjuster sku={only.sku} value={only.shop_stock || 0} onChange={onStock} />
-            : <Num value={group.shop} muted />}
-        </td>
-        {showShopify && <td className="px-3 py-2.5 text-right"><Num value={group.shopify} muted /></td>}
-        {showEbay && (
-          <td className="px-3 py-2.5 text-right">
-            <EbayQty value={group.ebay} listings={group.ebayDuplicates > 0 ? 2 : 1} />
-          </td>
-        )}
+      <MetricStrip
+        fba={group.fba}
+        shop={group.shop}
+        shopify={group.shopify}
+        ebay={group.ebay}
+        showShopify={showShopify}
+        showEbay={showEbay}
+      />
 
-        <td className="px-3 py-2.5 text-right">
-          <span className="tnum text-sm font-bold text-slate-900 dark:text-slate-100">{group.total}</span>
-        </td>
-        <td className="px-4 py-2.5"><StatusPill status={group.status} /></td>
-      </tr>
-
-      {!single && open && group.items.map(item => {
-        const total = totalStock(item);
-        return (
-          <tr key={item.sku} className="bg-slate-50/40 text-slate-600 dark:bg-slate-800/20 dark:text-slate-400">
-            <td className="py-2 pl-12 pr-4">
-              <p className="truncate text-sm font-medium text-slate-700 dark:text-slate-300">
-                {item.variant_label || <span className="text-slate-400 italic">Unlabelled</span>}
-              </p>
-              <p className="truncate font-mono text-[11px] text-slate-400 dark:text-slate-500">
-                {item.sku}
-                {item.fba_inbound > 0 && (
-                  <span
-                    className="ml-2 font-sans font-semibold text-indigo-500 dark:text-indigo-400"
-                    title="Units in transit to an Amazon fulfilment centre"
-                  >
-                    ↗ {item.fba_inbound} in transit
-                  </span>
-                )}
-              </p>
-            </td>
-            <td className="px-3 py-2 text-right"><Num value={item.fba_quantity || 0} muted /></td>
-            <td className="px-3 py-2 text-center">
-              <StockAdjuster sku={item.sku} value={item.shop_stock || 0} onChange={onStock} />
-            </td>
-            {showShopify && <td className="px-3 py-2 text-right"><Num value={item.shopify_quantity || 0} muted /></td>}
-            {showEbay && (
-              <td className="px-3 py-2 text-right">
-                <EbayQty value={item.ebay_quantity || 0} listings={item.ebay_listing_count || 0} />
-              </td>
-            )}
-            <td className="px-3 py-2 text-right">
-              <span className={`tnum text-sm font-semibold ${
-                total === 0 ? 'text-red-500' : total <= LOW_STOCK_THRESHOLD ? 'text-amber-500' : 'text-slate-700 dark:text-slate-300'
-              }`}>{total}</span>
-            </td>
-            <td className="px-4 py-2"><StatusPill status={statusOf(total)} /></td>
-          </tr>
-        );
-      })}
-    </>
+      {!family ? (
+        <div className="depo-band border-t border-line-soft px-3.5 py-3">
+          <p className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-kraft"><IconPencil size={12} /> DEPO stock</p>
+          <StockAdjuster block sku={only.sku} label={group.name} value={only.shop_stock || 0} onChange={onStock} />
+        </div>
+      ) : open && (
+        <div className="divide-y divide-line-soft border-t border-line-soft bg-sunken/50">
+          {group.items.map(item => {
+            const total = totalStock(item);
+            return (
+              <div key={item.sku} className="px-3.5 py-3">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-medium text-ink">{item.variant_label || item.sku}</p>
+                    <p className="code truncate text-xs text-ink-2">{item.sku}</p>
+                  </div>
+                  <div className="shrink-0 text-right">
+                    <p className="text-sm"><TotalCell total={total} strong /></p>
+                    <StatusPill status={statusOf(total)} />
+                  </div>
+                </div>
+                <p className="mt-2 flex gap-3 text-xs text-ink-2">
+                  <span>FBA <span className="font-semibold text-ink">{count(item.fba_quantity || 0)}</span></span>
+                  {showShopify && <span>Shopify <span className="font-semibold text-ink">{count(item.shopify_quantity || 0)}</span></span>}
+                  {showEbay && <span>eBay <span className="font-semibold text-ink">{count(item.ebay_quantity || 0)}</span></span>}
+                </p>
+                <div className="mt-2.5">
+                  <StockAdjuster
+                    block
+                    sku={item.sku}
+                    label={`${group.name} ${item.variant_label || ''}`.trim()}
+                    value={item.shop_stock || 0}
+                    onChange={onStock}
+                  />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
   );
 }

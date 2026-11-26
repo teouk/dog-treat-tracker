@@ -7,23 +7,30 @@ const items = [
   { href: '/history', label: 'History' },
 ];
 
+/**
+ * Page tabs. The active tab is marked by a kraft rule along the bottom edge
+ * of the app bar, so it reads as a place rather than as a button.
+ */
 export default function Nav() {
   const pathname = usePathname();
   return (
-    <nav className="hidden items-center gap-1 sm:flex">
+    <nav aria-label="Pages" className="flex h-full items-stretch gap-1">
       {items.map(item => {
         const active = item.href === '/' ? pathname === '/' : pathname.startsWith(item.href);
         return (
           <Link
             key={item.href}
             href={item.href}
-            className={`rounded-lg px-3 py-1.5 text-sm font-semibold transition-colors ${
-              active
-                ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
-                : 'text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'
+            aria-current={active ? 'page' : undefined}
+            className={`relative flex items-center px-3 text-sm font-semibold transition-colors ${
+              active ? 'text-ink' : 'text-ink-2 hover:text-ink'
             }`}
           >
             {item.label}
+            <span
+              aria-hidden
+              className={`absolute inset-x-3 -bottom-px h-0.5 rounded-full ${active ? 'bg-kraft' : 'bg-transparent'}`}
+            />
           </Link>
         );
       })}

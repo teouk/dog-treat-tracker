@@ -169,5 +169,34 @@ export async function ensureSchema(): Promise<void> {
     )
   `;
 
+  // --- channel sync log ---
+  // One row per sync attempt (button or nightly cron), successful or not, so
+  // the history view can show when each channel last moved and why it
+  // failed. sync_run_items records the SKUs whose channel quantity changed;
+  // DEPO movements from a sync are already in stock_adjustments.
+  await sql`
+    CREATE TABLE IF NOT EXISTS sync_runs (
+      id           BIGSERIAL PRIMARY KEY,
+      channel      TEXT NOT NULL,
+      kind         TEXT NOT NULL,
+      ok           BOOLEAN NOT NULL,
+      summary      TEXT,
+      triggered_by TEXT,
+      elapsed_ms   INTEGER,
+      created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `;
+  await sql`
+    CREATE TABLE IF NOT EXISTS sync_run_items (
+      id         BIGSERIAL PRIMARY KEY,
+      run_id     BIGINT NOT NULL REFERENCES sync_runs(id) ON DELETE CASCADE,
+      sku        TEXT NOT NULL,
+      before_qty INTEGER NOT NULL,
+      after_qty  INTEGER NOT NULL
+    )
+  `;
+  await sql`CREATE INDEX IF NOT EXISTS idx_sync_runs_created ON sync_runs(created_at DESC)`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_sync_run_items_run ON sync_run_items(run_id)`;
+
   migrationRan = true;
 }

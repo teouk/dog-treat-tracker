@@ -1,6 +1,8 @@
 'use client';
 import { useState } from 'react';
 import { signIn } from 'next-auth/react';
+import { TagMark } from '@/components/AppHeader';
+import { Spinner } from '@/components/Icons';
 
 export default function Login() {
   const [email, setEmail] = useState('');
@@ -13,57 +15,65 @@ export default function Login() {
     setLoading(true);
     setError('');
     const result = await signIn('credentials', { email, password, redirect: false });
-    if (result?.error) setError('Invalid email or password.');
+    if (result?.error) setError('That email and password don’t match. Check them and try again.');
     setLoading(false);
   };
 
+  const field =
+    'w-full rounded-md border border-line bg-raised px-3.5 py-2.5 text-sm text-ink outline-none transition-colors focus:border-kraft focus:shadow-[0_0_0_1px_var(--kraft)]';
+
   return (
-    <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 p-6">
+    <div className="flex min-h-screen items-center justify-center bg-canvas p-6">
       <div className="w-full max-w-sm">
-        <div className="text-center mb-8">
-          <h1 className="text-xl font-black tracking-tight text-slate-900 dark:text-slate-100">
-            Glorious Treats <span className="text-blue-600 dark:text-blue-400">&amp; Chews</span>
+        <div className="mb-8 flex flex-col items-center text-center">
+          <TagMark size={40} />
+          <h1 className="type-wide mt-4 text-xl font-semibold tracking-tight text-ink">
+            Glorious Treats &amp; Chews
           </h1>
-          <p className="text-slate-400 dark:text-slate-500 text-sm mt-1">Inventory Management</p>
+          <p className="mt-1 text-sm text-ink-2">Stock across DEPO, Amazon, Shopify and eBay</p>
         </div>
 
-        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm p-6">
+        <div className="rounded-xl border border-line bg-surface p-6 shadow-lift">
           <form onSubmit={handleLogin} className="space-y-4">
             <div>
-              <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1.5">Email</label>
+              <label htmlFor="login-email" className="mb-1.5 block text-sm font-semibold text-ink-2">Email</label>
               <input
+                id="login-email"
                 type="email"
-                className="w-full px-3.5 py-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm text-slate-900 dark:text-slate-100 outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition-all"
+                autoComplete="email"
+                className={field}
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 required
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1.5">Password</label>
+              <label htmlFor="login-password" className="mb-1.5 block text-sm font-semibold text-ink-2">Password</label>
               <input
+                id="login-password"
                 type="password"
-                className="w-full px-3.5 py-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm text-slate-900 dark:text-slate-100 outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition-all"
+                autoComplete="current-password"
+                className={field}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 required
               />
             </div>
             {error && (
-              <div className="bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-800 rounded-lg px-3 py-2 text-sm text-red-600 dark:text-red-400 font-medium">
+              <div role="alert" className="rounded-md border border-[color-mix(in_oklab,var(--out)_45%,var(--line))] bg-[color-mix(in_oklab,var(--out)_9%,var(--surface))] px-3 py-2 text-sm font-medium text-ink">
                 {error}
               </div>
             )}
             <button
               disabled={loading}
-              className="w-full bg-blue-600 text-white font-semibold py-2.5 rounded-lg hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors text-sm"
+              className="w-full rounded-md bg-kraft py-2.5 text-sm font-semibold text-kraft-ink transition-colors hover:bg-kraft-strong disabled:cursor-not-allowed disabled:opacity-50"
             >
               {loading ? (
                 <span className="inline-flex items-center gap-2">
-                  <span className="w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                  Signing in...
+                  <Spinner size={14} />
+                  Signing in…
                 </span>
-              ) : 'Sign In'}
+              ) : 'Sign in'}
             </button>
           </form>
         </div>

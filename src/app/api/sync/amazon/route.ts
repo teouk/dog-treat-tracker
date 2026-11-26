@@ -10,6 +10,7 @@ import {
 } from '@/lib/amazon';
 import { deriveVariantLabel } from '@/lib/grouping';
 import { applyAmazonInbound } from '@/lib/outbound';
+import { withSyncLog } from '@/lib/sync-log';
 
 export const maxDuration = 60;
 
@@ -91,7 +92,7 @@ function decode(token: string | null): SyncState {
  * until `done` is true. No state is held in memory between calls, so a
  * dropped request costs one step, not the whole sync.
  */
-export async function GET(request: NextRequest) {
+async function handle(request: NextRequest) {
   const session = await auth();
   if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
@@ -379,3 +380,22 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: message, stage: state.stage }, { status: 500 });
   }
 }
+
+// Logged once, when the last step finishes or any step fails. Per-SKU FBA
+// changes are not diffed here: the refresh spans many requests, and the
+// DEPO deductions it makes are already in stock_adjustments.
+export const GET = withSyncLog(
+  {
+    channel: 'amazon',
+    kind: 'full',
+    isFinal: b => b.done === true,
+    summarize: b => {
+      const c = (b.counters || {}) as Record<string, number>;
+      const bits = [`${c.listings || 0} listings`, `${c.fbaUpdated || 0} FBA SKUs`];
+      if (c.variationFamilies) bits.push(`${c.variationFamilies} variation families`);
+      if (c.unitsDeducted) bits.push(`${c.unitsDeducted} units sent to Amazon deducted from DEPO`);
+      return bits.join(', ');
+    },
+  },
+  handle,
+);

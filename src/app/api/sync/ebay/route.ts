@@ -6,6 +6,7 @@ import { ensureSchema } from '@/lib/migrate';
 import { getEbayAccessToken, fetchActiveListings, isEbayConnected, EBAY_ENVIRONMENT } from '@/lib/ebay';
 import { buildSkuIndex, suggestMatch, type SkuCandidate } from '@/lib/ebay-match';
 import { syncWorkbookAfterStockChange } from '@/lib/workbook/auto-sync';
+import { withSyncLog } from '@/lib/sync-log';
 
 export const maxDuration = 60;
 
@@ -20,7 +21,7 @@ export const maxDuration = 60;
  * worth checking. That report is what drives relabelling the listings in eBay,
  * after which they match exactly and need no special handling.
  */
-export async function GET() {
+async function handle() {
   const session = await auth();
   if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
@@ -154,3 +155,18 @@ export async function GET() {
     return NextResponse.json({ success: false, error: message }, { status: 500 });
   }
 }
+
+export const GET = withSyncLog(
+  {
+    channel: 'ebay',
+    kind: 'stock',
+    field: 'ebay_quantity',
+    summarize: b => {
+      const bits = [`${Number(b.matched) || 0} SKUs matched from ${Number(b.listingsReturned) || 0} listings`];
+      if (b.unmatchedCount) bits.push(`${b.unmatchedCount} unmatched`);
+      if (b.duplicateCount) bits.push(`${b.duplicateCount} SKUs on more than one listing`);
+      return bits.join(', ');
+    },
+  },
+  handle,
+);
