@@ -49,6 +49,16 @@ export async function runFastSync(): Promise<FastSyncResult> {
 
   const { map: aggregate, failedBatches } = await fetchFbaQuantities(allSkus, token);
 
+  // Zero SKUs back from a non-empty catalogue is a failed sync, not a quiet
+  // one. Returning success here is what let the nightly cron stay green for
+  // months while no stock figure moved.
+  if (aggregate.size === 0 && failedBatches > 0) {
+    throw new Error(
+      `Amazon returned no stock data: all ${failedBatches} request batch(es) failed. ` +
+      'See the Vercel runtime logs for /api/sync for the reason.'
+    );
+  }
+
   const entries = Array.from(aggregate.entries());
   let updated = 0;
   const DB_BATCH = 20;

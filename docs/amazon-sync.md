@@ -67,6 +67,47 @@ the Full button's remaining wait is Amazon queueing a report on their side, so
 a longer function limit just waits longer inside one invocation instead of
 several. Report reuse is what removes that wait, and it costs nothing.
 
+## When Amazon figures stop updating
+
+Every Amazon call now fails loudly when Amazon rejects the app's credentials,
+and says which credential to fix. Before this, a rejected credential was
+counted as one more "failed batch": the Amazon button reported success with
+0 SKUs, the nightly cron returned 200, and stock sat frozen from 11 Sep to
+24 Nov 2026 with nothing on screen to say so.
+
+What happens now:
+
+- `/api/sync` and `/api/sync/amazon` return **502 `AMAZON_AUTH`** with a
+  message naming the fix, and log it so it shows in Vercel's error view. The
+  cron run is marked failed instead of green.
+- The fast sync also fails, rather than reporting success, if Amazon returns
+  no stock data at all for any other reason.
+- The full sync checks every report response. An error body used to read as
+  "report still being prepared" until the client gave up after 40 steps.
+- The dashboard shows an amber warning once no Amazon figure has moved for
+  two days.
+
+A 403 can also mean the app lacks an SP-API role. The catalog and inbound
+stages still degrade quietly for that; they only stop when Amazon's message
+names the credentials.
+
+### Rotating the LWA client secret
+
+Amazon expires SP-API client secrets on a schedule and emails the developer
+contact beforehand. When the error reads *"The LWA secret token you provided
+has expired"*:
+
+1. Seller Central → **Apps and Services → Develop Apps** → the app →
+   **LWA credentials → View**, and rotate the client secret.
+2. Vercel → project → **Settings → Environment Variables**: replace
+   `SP_API_CLIENT_SECRET` (Production) with the new value.
+3. Redeploy. Environment changes only reach new deployments.
+4. Press the **Amazon** button. Then run **Full** to catch up on listings
+   and inbound shipments.
+
+The refresh token (`SP_API_REFRESH_TOKEN`) is separate, and rotating the
+secret does not change it.
+
 ## Verification
 
 ```bash
@@ -75,5 +116,6 @@ npm run verify:amazon
 
 Covers token caching (including concurrent callers and failure recovery), the
 rate limiter's burst and sustained behaviour, the concurrency helper's limit
-and ordering, and every branch of the report-reuse decision. Stubs the network
+and ordering, every branch of the report-reuse decision, and how each stage treats a
+rejected credential versus a missing role. Stubs the network
 throughout, so it needs no credentials.

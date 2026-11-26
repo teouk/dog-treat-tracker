@@ -66,6 +66,7 @@ async function main() {
   await rateLimiterChecks();
   await concurrencyChecks();
   await reportReuseChecks();
+  await authFailureChecks();
 
   console.log(failures === 0 ? '\nAMAZON CLIENT OK' : `\n${failures} CHECK(S) FAILED`);
   process.exit(failures === 0 ? 0 : 1);
@@ -179,6 +180,97 @@ async function reportReuseChecks() {
   check('a network error returns null rather than throwing',
     (await amazon.findRecentReport('tok', 'TYPE', SIX_HOURS)) === null);
 
+  globalThis.fetch = realFetch;
+}
+
+/**
+ * The production failure, Aug–Nov 2026: the LWA client secret expired, every
+ * FBA call came back 403, and the fast sync reported success with nothing
+ * updated. These pin down that it now fails loudly and says what to fix.
+ */
+async function authFailureChecks() {
+  console.log('\n-- credential failures --');
+  const amazon = await import('../src/lib/amazon');
+  const realFetch = globalThis.fetch;
+  const realError = console.error;
+  console.error = () => {};
+
+  // Amazon's exact body from the Vercel logs.
+  const expiredBody = JSON.stringify({
+    errors: [{
+      code: 'Unauthorized',
+      message: 'Access to requested resource is denied.',
+      details: 'The LWA secret token you provided has expired.',
+    }],
+  });
+  const roleBody = JSON.stringify({
+    errors: [{ code: 'Unauthorized', message: 'Access to requested resource is denied.' }],
+  });
+
+  const respond = (status: number, body: string) => {
+    let hits = 0;
+    globalThis.fetch = (async () => {
+      hits++;
+      return {
+        ok: status >= 200 && status < 300,
+        status,
+        json: async () => JSON.parse(body),
+        text: async () => body,
+      };
+    }) as unknown as typeof fetch;
+    return () => hits;
+  };
+
+  const threw = async (p: Promise<unknown>) => {
+    try { await p; return null; } catch (e) { return e; }
+  };
+
+  respond(403, expiredBody);
+  const fba = await threw(amazon.fetchFbaQuantities(['A', 'B'], 'tok'));
+  check('FBA 403 throws instead of counting a failed batch',
+    fba instanceof amazon.AmazonAuthError, String(fba));
+  check('the message says to rotate the client secret',
+    fba instanceof Error && /rotate the client secret/.test(fba.message)
+      && /SP_API_CLIENT_SECRET/.test(fba.message),
+    fba instanceof Error ? fba.message : '');
+  check("Amazon's own wording is kept as detail",
+    fba instanceof amazon.AmazonAuthError && /has expired/.test(fba.detail));
+
+  respond(403, expiredBody);
+  check('report lookup throws on an expired secret rather than returning null',
+    (await threw(amazon.findRecentReport('tok', 'TYPE', 1000))) instanceof amazon.AmazonAuthError);
+
+  respond(403, expiredBody);
+  check('catalog lookup throws on an expired secret',
+    (await threw(amazon.fetchParentAsins(['B000'], 'tok'))) instanceof amazon.AmazonAuthError);
+
+  respond(403, expiredBody);
+  check('inbound shipments throw on an expired secret',
+    (await threw(amazon.fetchInboundShipments('tok'))) instanceof amazon.AmazonAuthError);
+
+  // A missing role is a 403 too, and those stages must still degrade quietly.
+  respond(403, roleBody);
+  const inbound = await threw(amazon.fetchInboundShipments('tok'));
+  check('inbound still degrades to empty when only a role is missing', inbound === null);
+
+  respond(403, roleBody);
+  check('catalog still degrades to empty when only a role is missing',
+    (await threw(amazon.fetchParentAsins(['B000'], 'tok'))) === null);
+
+  respond(403, expiredBody);
+  check('spJson throws AmazonAuthError on 403',
+    (await threw(amazon.spJson('/x', 'tok'))) instanceof amazon.AmazonAuthError);
+
+  respond(400, JSON.stringify({ errors: [{ code: 'InvalidInput', message: 'bad marketplace' }] }));
+  const bad = await threw(amazon.spJson('/x', 'tok'));
+  check("spJson surfaces Amazon's message on other errors",
+    bad instanceof amazon.AmazonApiError && /bad marketplace/.test(bad.message),
+    bad instanceof Error ? bad.message : '');
+
+  check('invalid_grant is explained as a refresh-token problem',
+    /SP_API_REFRESH_TOKEN/.test(amazon.explainAuthFailure('invalid_grant — The request has an invalid grant parameter')));
+
+  console.error = realError;
   globalThis.fetch = realFetch;
 }
 

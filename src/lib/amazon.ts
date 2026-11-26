@@ -17,6 +17,121 @@ const INBOUND_CONCURRENCY = 4;
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
 /**
+ * Amazon refused our credentials, as opposed to a single request failing.
+ *
+ * This has to stop the sync, not be counted as a "failed batch". When the
+ * app's LWA client secret expired, every FBA request came back 403, the fast
+ * sync reported success with zero SKUs updated, and the nightly cron went
+ * green for months while stock froze.
+ */
+export class AmazonAuthError extends Error {
+  constructor(message: string, readonly status: number, readonly detail: string) {
+    super(message);
+    this.name = 'AmazonAuthError';
+  }
+}
+
+/** Amazon answered, but not with what we asked for. */
+export class AmazonApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = 'AmazonApiError';
+  }
+}
+
+/** Flatten an SP-API or LWA error body into one readable line. */
+export function describeAmazonError(body: string): string {
+  try {
+    const parsed = JSON.parse(body);
+    const first = Array.isArray(parsed?.errors) ? parsed.errors[0] : null;
+    if (first) {
+      return [first.code, first.message, first.details].filter(Boolean).join(' — ');
+    }
+    if (parsed?.error) {
+      return [parsed.error, parsed.error_description].filter(Boolean).join(' — ');
+    }
+  } catch {
+    // Not JSON; fall through to the raw text.
+  }
+  return body.trim().substring(0, 300) || '(empty response)';
+}
+
+/**
+ * Turn Amazon's wording into what to actually do about it. The raw messages
+ * are accurate but say nothing about where the fix lives.
+ */
+export function explainAuthFailure(detail: string): string {
+  if (/secret.*expired|expired.*secret/i.test(detail)) {
+    return (
+      "Amazon rejected the app's LWA client secret because it has expired. " +
+      'In Seller Central go to Apps and Services → Develop Apps, open the app\'s ' +
+      'LWA credentials and rotate the client secret, then put the new value in ' +
+      'SP_API_CLIENT_SECRET on Vercel and redeploy.'
+    );
+  }
+  if (/invalid_grant|refresh token/i.test(detail)) {
+    return (
+      'Amazon no longer accepts the refresh token. Re-authorise the app in ' +
+      'Seller Central and put the new token in SP_API_REFRESH_TOKEN on Vercel, ' +
+      'then redeploy.'
+    );
+  }
+  if (/invalid_client/i.test(detail)) {
+    return (
+      'Amazon does not recognise the app credentials. Check SP_API_CLIENT_ID and ' +
+      'SP_API_CLIENT_SECRET on Vercel against the app in Seller Central.'
+    );
+  }
+  return `Amazon refused the app's credentials: ${detail}`;
+}
+
+/**
+ * True when a failure is about who we are rather than what we asked for.
+ *
+ * Every 401 counts. A 403 is ambiguous — it is also how SP-API says the app
+ * lacks a role, which the catalog and inbound stages deliberately tolerate —
+ * so it only counts when Amazon names the credentials as the problem.
+ */
+export function isCredentialFailure(status: number, detail: string): boolean {
+  if (status === 401) return true;
+  if (status !== 403) return false;
+  return /LWA|access token|secret|expired|revoked|signature/i.test(detail);
+}
+
+async function authErrorFrom(res: Response): Promise<AmazonAuthError> {
+  invalidateAccessToken();
+  const detail = describeAmazonError(await res.text());
+  return new AmazonAuthError(explainAuthFailure(detail), res.status, detail);
+}
+
+/**
+ * Fetch an SP-API path and return its JSON, throwing a readable error for
+ * anything other than success. Retries briefly on throttling.
+ *
+ * The full sync used to `res.json()` every response unchecked, so a refused
+ * report request surfaced only as "Failed to request report", and a refused
+ * status poll looked like a report still being prepared — forever.
+ */
+export async function spJson<T = Record<string, unknown>>(
+  path: string,
+  token: string,
+  init?: RequestInit
+): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    const res = await spFetch(path, token, init);
+    if ((res.status === 429 || res.status === 503) && attempt < 4) {
+      await sleep(1500 * attempt);
+      continue;
+    }
+    if (res.ok) return (await res.json()) as T;
+    if (res.status === 401 || res.status === 403) throw await authErrorFrom(res);
+
+    const detail = describeAmazonError(await res.text());
+    throw new AmazonApiError(`Amazon returned ${res.status}: ${detail}`, res.status);
+  }
+}
+
+/**
  * Token bucket matching how SP-API actually meters requests: a sustained rate
  * with a burst allowance on top, rather than a flat sleep after every call.
  *
@@ -121,8 +236,16 @@ async function requestAccessToken(): Promise<string> {
     };
     return token;
   } catch (error) {
-    console.error('Amazon Auth Error:', error);
-    throw new Error('Failed to authenticate with Amazon');
+    const data = (error as { response?: { status?: number; data?: unknown } })?.response;
+    if (data) {
+      const detail = describeAmazonError(
+        typeof data.data === 'string' ? data.data : JSON.stringify(data.data ?? '')
+      );
+      console.error(`[amazon] LWA token request ${data.status}:`, detail);
+      throw new AmazonAuthError(explainAuthFailure(detail), data.status ?? 0, detail);
+    }
+    console.error('[amazon] LWA token request failed:', error);
+    throw new Error('Could not reach Amazon to sign in. Try again in a minute.');
   }
 }
 
@@ -201,9 +324,14 @@ async function fetchFbaBatch(
         continue;
       }
       if (!res.ok) {
-        // Now that tokens are cached, a rejected one would be reused for the
-        // rest of its hour. Drop it so the next attempt authenticates afresh.
-        if (res.status === 401 || res.status === 403) invalidateAccessToken();
+        // Stock is the whole point of this call, so any 401/403 is fatal
+        // rather than one more failed batch. authErrorFrom also drops the
+        // cached token so the next attempt authenticates afresh.
+        if (res.status === 401 || res.status === 403) {
+          const err = await authErrorFrom(res);
+          console.error(`[amazon] FBA batch ${res.status}:`, err.detail);
+          throw err;
+        }
         const body = await res.text();
         console.error(`[amazon] FBA batch ${res.status}:`, body.substring(0, 200));
         return { map, failed: true };
@@ -298,8 +426,12 @@ export async function fetchParentAsins(
           continue;
         }
         if (!res.ok) {
-          if (res.status === 401 || res.status === 403) invalidateAccessToken();
-          console.error(`[amazon] catalog batch ${res.status}:`, (await res.text()).substring(0, 200));
+          const detail = describeAmazonError(await res.text());
+          if (isCredentialFailure(res.status, detail)) {
+            invalidateAccessToken();
+            throw new AmazonAuthError(explainAuthFailure(detail), res.status, detail);
+          }
+          console.error(`[amazon] catalog batch ${res.status}:`, detail);
           break;
         }
 
@@ -328,6 +460,7 @@ export async function fetchParentAsins(
         break;
       }
     } catch (e) {
+      if (e instanceof AmazonAuthError) throw e;
       console.error('[amazon] catalog batch failed:', e);
     }
 
@@ -388,11 +521,12 @@ export async function fetchInboundShipments(
         continue;
       }
       if (!res.ok) {
-        if (res.status === 401 || res.status === 403) invalidateAccessToken();
-        console.error(
-          `[amazon] inbound shipments ${res.status}:`,
-          (await res.text()).substring(0, 200)
-        );
+        const detail = describeAmazonError(await res.text());
+        if (isCredentialFailure(res.status, detail)) {
+          invalidateAccessToken();
+          throw new AmazonAuthError(explainAuthFailure(detail), res.status, detail);
+        }
+        console.error(`[amazon] inbound shipments ${res.status}:`, detail);
         return [];
       }
 
@@ -402,6 +536,7 @@ export async function fetchInboundShipments(
       nextToken = data.payload?.NextToken || null;
     } while (nextToken && guard < 20);
   } catch (e) {
+    if (e instanceof AmazonAuthError) throw e;
     console.error('[amazon] inbound shipment listing failed:', e);
     return [];
   }
@@ -426,8 +561,12 @@ export async function fetchInboundShipments(
           token
         );
         if (!res.ok) {
-          if (res.status === 401 || res.status === 403) invalidateAccessToken();
-          console.error(`[amazon] inbound items ${id} -> ${res.status}`);
+          const detail = describeAmazonError(await res.text());
+          if (isCredentialFailure(res.status, detail)) {
+            invalidateAccessToken();
+            throw new AmazonAuthError(explainAuthFailure(detail), res.status, detail);
+          }
+          console.error(`[amazon] inbound items ${id} -> ${res.status}:`, detail);
           return out;
         }
 
@@ -445,6 +584,7 @@ export async function fetchInboundShipments(
           });
         }
       } catch (e) {
+        if (e instanceof AmazonAuthError) throw e;
         // One unreadable shipment must not lose the other twenty-nine.
         console.error(`[amazon] inbound items ${id} failed:`, e);
       }
@@ -475,7 +615,9 @@ export type RecentReport = {
  * earlier today answers the question just as well as one built now.
  *
  * Returns null on any failure: a lookup problem should cost a fresh report,
- * never the sync.
+ * never the sync. The exception is a credential failure, which would only
+ * fail again on the very next request, so it is thrown here where the cause
+ * is clearest.
  */
 export async function findRecentReport(
   token: string,
@@ -492,8 +634,12 @@ export async function findRecentReport(
   try {
     const res = await spFetch(url, token);
     if (!res.ok) {
-      if (res.status === 401 || res.status === 403) invalidateAccessToken();
-      console.error(`[amazon] recent report lookup ${res.status}`);
+      const detail = describeAmazonError(await res.text());
+      if (isCredentialFailure(res.status, detail)) {
+        invalidateAccessToken();
+        throw new AmazonAuthError(explainAuthFailure(detail), res.status, detail);
+      }
+      console.error(`[amazon] recent report lookup ${res.status}:`, detail);
       return null;
     }
 
@@ -528,6 +674,7 @@ export async function findRecentReport(
 
     return best?.report ?? null;
   } catch (e) {
+    if (e instanceof AmazonAuthError) throw e;
     console.error('[amazon] recent report lookup failed:', e);
     return null;
   }

@@ -2,6 +2,7 @@ export const dynamic = 'force-dynamic';
 import { NextRequest, NextResponse } from 'next/server';
 import { auth } from '@/auth';
 import { runFastSync, NoSkusError } from '@/lib/sync';
+import { AmazonAuthError } from '@/lib/amazon';
 import { syncWorkbookAfterStockChange } from '@/lib/workbook/auto-sync';
 import { withSyncLog } from '@/lib/sync-log';
 
@@ -33,6 +34,15 @@ async function handle(request: NextRequest) {
   } catch (err) {
     if (err instanceof NoSkusError) {
       return NextResponse.json({ success: false, error: 'NO_SKUS', message: err.message }, { status: 400 });
+    }
+    if (err instanceof AmazonAuthError) {
+      // Logged as an error so it shows in Vercel's error view, and returned
+      // as a failure so the cron run is marked failed rather than green.
+      console.error('[sync] Amazon credentials rejected:', err.detail);
+      return NextResponse.json(
+        { success: false, error: 'AMAZON_AUTH', message: err.message, detail: err.detail },
+        { status: 502 }
+      );
     }
     const message = err instanceof Error ? err.message : 'Unknown error';
     console.error('Sync Route Crash:', message);

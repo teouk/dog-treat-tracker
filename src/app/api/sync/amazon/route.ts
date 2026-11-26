@@ -5,8 +5,9 @@ import { syncWorkbookAfterStockChange } from '@/lib/workbook/auto-sync';
 import { getDb } from '@/lib/db';
 import { ensureSchema } from '@/lib/migrate';
 import {
-  getAccessToken, spFetch, fetchFbaQuantities, fetchParentAsins,
+  getAccessToken, spJson, fetchFbaQuantities, fetchParentAsins,
   fetchInboundShipments, findRecentReport, UK_MARKETPLACE_ID,
+  AmazonAuthError, AmazonApiError,
 } from '@/lib/amazon';
 import { deriveVariantLabel } from '@/lib/grouping';
 import { applyAmazonInbound } from '@/lib/outbound';
@@ -131,24 +132,26 @@ async function handle(request: NextRequest) {
           });
         }
 
-        const res = await spFetch('/reports/2021-06-30/reports', token, {
+        const data = await spJson<{ reportId?: string }>('/reports/2021-06-30/reports', token, {
           method: 'POST',
           body: JSON.stringify({
             reportType: LISTINGS_REPORT_TYPE,
             marketplaceIds: [UK_MARKETPLACE_ID],
           }),
         });
-        const data = await res.json();
         if (!data.reportId) {
-          return NextResponse.json({ error: 'Failed to request report', detail: data }, { status: 500 });
+          throw new AmazonApiError('Amazon accepted the report request but returned no report ID', 502);
         }
         state.reportId = data.reportId;
       }
 
       while (!outOfTime()) {
         await new Promise(r => setTimeout(r, 2000));
-        const res = await spFetch(`/reports/2021-06-30/reports/${state.reportId}`, token);
-        const data = await res.json();
+        // Checked: an unchecked error body has no processingStatus, which
+        // used to read as "still preparing" until the client gave up.
+        const data = await spJson<{ processingStatus?: string; reportDocumentId?: string }>(
+          `/reports/2021-06-30/reports/${state.reportId}`, token
+        );
 
         if (data.processingStatus === 'DONE') {
           state.documentId = data.reportDocumentId;
@@ -178,9 +181,14 @@ async function handle(request: NextRequest) {
         return NextResponse.json({ done: false, token: encode(state), stage: 'report', progress: 'Restarting report', counters: state.counters });
       }
 
-      const docRes = await spFetch(`/reports/2021-06-30/documents/${state.documentId}`, token);
-      const docData = await docRes.json();
+      const docData = await spJson<{ url?: string; compressionAlgorithm?: string }>(
+        `/reports/2021-06-30/documents/${state.documentId}`, token
+      );
+      if (!docData.url) throw new AmazonApiError('Amazon returned no download link for the listings report', 502);
       const fileRes = await fetch(docData.url);
+      if (!fileRes.ok) {
+        throw new AmazonApiError(`Downloading the listings report failed (${fileRes.status})`, fileRes.status);
+      }
 
       let text: string;
       if (docData.compressionAlgorithm === 'GZIP') {
@@ -376,7 +384,15 @@ async function handle(request: NextRequest) {
 
     return NextResponse.json({ done: true, stage: 'done', counters: state.counters });
   } catch (err) {
+    if (err instanceof AmazonAuthError) {
+      console.error(`[sync/amazon] credentials rejected at ${state.stage}:`, err.detail);
+      return NextResponse.json(
+        { error: err.message, code: 'AMAZON_AUTH', detail: err.detail, stage: state.stage },
+        { status: 502 }
+      );
+    }
     const message = err instanceof Error ? err.message : 'Unknown error';
+    console.error(`[sync/amazon] failed at ${state.stage}:`, message);
     return NextResponse.json({ error: message, stage: state.stage }, { status: 500 });
   }
 }
