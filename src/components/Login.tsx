@@ -1,7 +1,7 @@
 'use client';
 import { useState } from 'react';
 import { signIn } from 'next-auth/react';
-import { TagMark } from '@/components/AppHeader';
+import { Logo } from '@/components/AppHeader';
 import { Spinner } from '@/components/Icons';
 
 export default function Login() {
@@ -26,11 +26,10 @@ export default function Login() {
     <div className="flex min-h-screen items-center justify-center bg-canvas p-6">
       <div className="w-full max-w-sm">
         <div className="mb-8 flex flex-col items-center text-center">
-          <TagMark size={40} />
-          <h1 className="type-wide mt-4 text-xl font-semibold tracking-tight text-ink">
-            Glorious Treats &amp; Chews
+          <h1>
+            <Logo height={112} className="h-24 sm:h-28" />
           </h1>
-          <p className="mt-1 text-sm text-ink-2">Stock across DEPO, Amazon, Shopify and eBay</p>
+          <p className="mt-5 text-sm text-ink-2">Stock across DEPO, Amazon, Shopify and eBay</p>
         </div>
 
         <div className="rounded-xl border border-line bg-surface p-6 shadow-lift">

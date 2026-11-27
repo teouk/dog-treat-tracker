@@ -1,31 +1,28 @@
 'use client';
+import Image from 'next/image';
+import Link from 'next/link';
 import { signOut } from 'next-auth/react';
 import Nav from '@/components/Nav';
 import ThemeToggle from '@/components/ThemeToggle';
 import { IconSignOut } from '@/components/Icons';
 
-/** A kraft shelf tag — the same label that marks DEPO stock in the table. */
-export function TagMark({ size = 22 }: { size?: number }) {
+/**
+ * The official Glorious Treats & Chews logo (public/glorious-logo.svg, 385×167).
+ * Its white outline keeps it legible on both the dark and light themes.
+ * Pass a height class to size it responsively; width follows the aspect ratio.
+ */
+export function Logo({ height = 36, className = '' }: { height?: number; className?: string }) {
   return (
-    <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden>
-      <path
-        d="M3 6.5A2.5 2.5 0 0 1 5.5 4h9.2a2.5 2.5 0 0 1 1.8.8l4.3 4.7a2.5 2.5 0 0 1 0 3.4l-4.3 4.7a2.5 2.5 0 0 1-1.8.8H5.5A2.5 2.5 0 0 1 3 16.5v-10Z"
-        fill="var(--kraft)"
-      />
-      <circle cx="16.2" cy="11.2" r="1.6" fill="var(--canvas)" />
-      <path d="M6.5 9h5.5M6.5 12.5h4" stroke="var(--kraft-ink)" strokeWidth="1.6" strokeLinecap="round" opacity="0.7" />
-    </svg>
-  );
-}
-
-export function Wordmark() {
-  return (
-    <span className="flex min-w-0 items-center gap-2.5">
-      <TagMark />
-      <span className="type-wide hidden truncate text-[15px] font-semibold tracking-tight text-ink sm:inline">
-        Glorious Treats &amp; Chews
-      </span>
-    </span>
+    <Image
+      src="/glorious-logo.svg"
+      alt="Glorious Treats & Chews"
+      width={Math.round((height * 385) / 167)}
+      height={height}
+      priority
+      unoptimized
+      className={`block w-auto max-w-none select-none ${className}`}
+      draggable={false}
+    />
   );
 }
 
@@ -36,8 +33,10 @@ export function Wordmark() {
 export default function AppHeader({ actions }: { actions?: React.ReactNode }) {
   return (
     <header className="border-b border-line bg-canvas">
-      <div className="mx-auto flex h-14 max-w-[1320px] items-stretch gap-3 px-4 sm:gap-6 sm:px-6">
-        <div className="flex items-center"><Wordmark /></div>
+      <div className="mx-auto flex h-14 max-w-[1320px] items-stretch gap-2 px-3 sm:gap-6 sm:px-6">
+        <Link href="/" className="flex shrink-0 items-center rounded-md" aria-label="Glorious Treats & Chews, Inventory">
+          <Logo height={38} className="h-[30px] sm:h-[38px]" />
+        </Link>
         <Nav />
         <div className="ml-auto flex items-center gap-1">
           {actions}

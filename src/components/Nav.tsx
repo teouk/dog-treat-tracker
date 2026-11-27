@@ -14,7 +14,7 @@ const items = [
 export default function Nav() {
   const pathname = usePathname();
   return (
-    <nav aria-label="Pages" className="flex h-full items-stretch gap-1">
+    <nav aria-label="Pages" className="flex h-full items-stretch sm:gap-1">
       {items.map(item => {
         const active = item.href === '/' ? pathname === '/' : pathname.startsWith(item.href);
         return (
@@ -22,14 +22,14 @@ export default function Nav() {
             key={item.href}
             href={item.href}
             aria-current={active ? 'page' : undefined}
-            className={`relative flex items-center px-3 text-sm font-semibold transition-colors ${
+            className={`relative flex items-center px-2.5 text-sm sm:px-3 font-semibold transition-colors ${
               active ? 'text-ink' : 'text-ink-2 hover:text-ink'
             }`}
           >
             {item.label}
             <span
               aria-hidden
-              className={`absolute inset-x-3 -bottom-px h-0.5 rounded-full ${active ? 'bg-kraft' : 'bg-transparent'}`}
+              className={`absolute inset-x-2.5 -bottom-px sm:inset-x-3 h-0.5 rounded-full ${active ? 'bg-kraft' : 'bg-transparent'}`}
             />
           </Link>
         );
