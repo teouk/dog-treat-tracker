@@ -73,6 +73,7 @@ export async function runFastSync(): Promise<FastSyncResult> {
         fba_reserved      = ${data.reserved},
         fba_unfulfillable = ${data.unfulfillable},
         asin              = COALESCE(NULLIF(${data.asin}, ''), inventory.asin),
+        fnsku             = COALESCE(NULLIF(${data.fnsku}, ''), inventory.fnsku),
         product_name = CASE
           WHEN (inventory.product_name IS NULL OR inventory.product_name = '') AND ${data.name} != ''
           THEN ${data.name}

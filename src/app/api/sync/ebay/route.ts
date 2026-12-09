@@ -7,6 +7,7 @@ import { getEbayAccessToken, fetchActiveListings, isEbayConnected, EBAY_ENVIRONM
 import { buildSkuIndex, suggestMatch, type SkuCandidate } from '@/lib/ebay-match';
 import { syncWorkbookAfterStockChange } from '@/lib/workbook/auto-sync';
 import { withSyncLog } from '@/lib/sync-log';
+import { scheduleFullSheetSync } from '@/lib/sheets/hooks';
 
 export const maxDuration = 60;
 
@@ -133,6 +134,10 @@ async function handle() {
         quantitiesAgree: rows.every(r => r.quantity === rows[0].quantity),
       }))
       .sort((a, b) => b.total - a.total);
+
+    // eBay feeds no sheet column, but a full pass after any channel sync
+    // keeps the sheet and its audit tab reconciled with the database.
+    scheduleFullSheetSync('ebay', session.user?.email || null);
 
     return NextResponse.json({
       success: true,

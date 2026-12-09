@@ -281,6 +281,8 @@ export type FbaSummary = {
   qty: number;
   name: string;
   asin: string;
+  /** Amazon's fulfilment-network SKU, the label on the unit (X00…). */
+  fnsku: string;
   /** Ready to ship right now. */
   fulfillable: number;
   /** Working + shipped + receiving, i.e. stock already on its way to Amazon. */
@@ -347,6 +349,7 @@ async function fetchFbaBatch(
           qty: n(item.totalQuantity),
           name: item.productName || '',
           asin: item.asin || '',
+          fnsku: typeof item.fnsku === 'string' ? item.fnsku.trim() : '',
           fulfillable: n(d.fulfillableQuantity),
           inbound:
             n(d.inboundWorkingQuantity) +

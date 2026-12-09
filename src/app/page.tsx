@@ -17,10 +17,25 @@ import {
   type InventoryItem, type Channel, type StatusFilter, type Status, type ProductGroup,
   LOW_STOCK_THRESHOLD, statusOf, totalStock, buildGroups,
 } from '@/lib/inventory-view';
-import { count, plural } from '@/lib/format';
+import { count, formatWhen, plural } from '@/lib/format';
 import { useNow } from '@/lib/use-now';
 
 type SortKey = 'name-asc' | 'name-desc' | 'stock-asc' | 'stock-desc';
+
+/** GET /api/sheets/status — see src/lib/sheets/sync.ts. */
+type SheetStatus = {
+  state: 'off' | 'misconfigured' | 'ready';
+  configError: string | null;
+  spreadsheetUrl: string | null;
+  spreadsheetTitle: string | null;
+  lastRun: { ok: boolean; error: string | null; createdAt: string } | null;
+  lastSuccessAt: string | null;
+  pendingCount: number;
+  oldestPendingAt: string | null;
+};
+
+/** Queued edits older than this mean the background write is stuck. */
+const SHEET_PENDING_WARN_MS = 60_000;
 
 const SORTS: Array<{ key: SortKey; label: string }> = [
   { key: 'name-asc', label: 'Name A–Z' },
@@ -105,8 +120,11 @@ export default function InventoryDashboard() {
   const [showReceive, setShowReceive] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [deductAmazon, setDeductAmazon] = useState(true);
+  const [sheetStatus, setSheetStatus] = useState<SheetStatus | null>(null);
+  const [sheetLoading, setSheetLoading] = useState(false);
 
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sheetTimers = useRef<Array<ReturnType<typeof setTimeout>>>([]);
   const searchRef = useRef<HTMLInputElement>(null);
 
   // The filter bar is sticky and its height changes as it wraps; the table
@@ -159,6 +177,9 @@ export default function InventoryDashboard() {
         if (typeof settings.deductOutboundAmazon === 'boolean') {
           setDeductAmazon(settings.deductOutboundAmazon);
         }
+        // Separate from the batch above: the sheet segment is optional and
+        // must never hold up or break the inventory load.
+        void fetchSheetStatus();
       } finally {
         if (!cancelled) setFetching(false);
       }
@@ -171,6 +192,50 @@ export default function InventoryDashboard() {
     const res = await fetch('/api/inventory');
     const data = await res.json();
     if (Array.isArray(data)) setInventory(data);
+  }
+
+  async function fetchSheetStatus() {
+    const res = await fetch('/api/sheets/status').catch(() => null);
+    if (!res?.ok) return;
+    const data = (await res.json().catch(() => null)) as SheetStatus | null;
+    if (data && typeof data.state === 'string') setSheetStatus(data);
+  }
+
+  /**
+   * The sheet is written in the background after a stock change (a short
+   * debounce, then the write), so look again a few times rather than once.
+   */
+  function refreshSheetStatusSoon() {
+    if (!sheetStatus || sheetStatus.state === 'off') return;
+    sheetTimers.current.forEach(clearTimeout);
+    sheetTimers.current = [3000, 7000, 15000].map(ms => setTimeout(() => void fetchSheetStatus(), ms));
+  }
+
+  useEffect(() => () => sheetTimers.current.forEach(clearTimeout), []);
+
+  /** "Sync" on the Google Sheet segment: a full reconciliation, awaited. */
+  async function triggerSheetSync() {
+    setSheetLoading(true);
+    progress('Writing stock to the Google Sheet…');
+    try {
+      const res = await fetch('/api/sheets/sync', { method: 'POST' });
+      const body = await res.json().catch(() => ({}));
+      if (res.status === 202) {
+        flash(body.reason ? `Sheet: ${body.reason}` : 'Sheet sync queued', 6000);
+      } else if (!res.ok) {
+        throw new Error(body.error || 'Sheet sync failed');
+      } else {
+        const bits = [`${body.cellsWritten || 0} cells in ${body.rowsChanged || 0} rows`];
+        if (body.unmatchedRows) bits.push(`${body.unmatchedRows} unmatched`);
+        if (body.unlistedSkus) bits.push(`${body.unlistedSkus} stocked SKUs not in the sheet`);
+        if (body.outsideValuation) bits.push(`${body.outsideValuation} rows outside valuation`);
+        flash(`Sheet updated — ${bits.join(' · ')}`, 8000);
+      }
+    } catch (e) {
+      flash(e instanceof Error ? e.message : 'Sheet sync failed', 15000, 'error');
+    }
+    await fetchSheetStatus();
+    setSheetLoading(false);
   }
 
   /** An in-flight message that stays until the work finishes. */
@@ -215,6 +280,7 @@ export default function InventoryDashboard() {
       }
 
       await fetchInventory();
+      refreshSheetStatusSoon();
       const seconds = ((body.elapsedMs || 0) / 1000).toFixed(1);
       const bits = [`${body.updated || 0} SKUs in ${seconds}s`];
       if (body.failedBatches) bits.push(`${body.failedBatches} batch(es) failed`);
@@ -263,6 +329,7 @@ export default function InventoryDashboard() {
         if (body.done) {
           done = true;
           await fetchInventory();
+          refreshSheetStatusSoon();
           const c = body.counters || {};
           const bits = [
             `${c.listings || 0} listings`,
@@ -293,6 +360,7 @@ export default function InventoryDashboard() {
       const body = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(body.error || 'Sync failed');
       await fetchInventory();
+      refreshSheetStatusSoon();
       flash(`Synced ${body.upserted || 0} variants across ${body.grouped || 0} products`);
     } catch (e) {
       flash(e instanceof Error ? e.message : 'Sync failed', 5000, 'error');
@@ -308,6 +376,7 @@ export default function InventoryDashboard() {
       const body = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(body.message || body.error || 'Sync failed');
       await fetchInventory();
+      refreshSheetStatusSoon();
 
       const bits = [`${body.matched || 0} matched`];
       if (body.unmatchedCount) bits.push(`${body.unmatchedCount} unmatched`);
@@ -364,6 +433,7 @@ export default function InventoryDashboard() {
 
   function applyStock(sku: string, next: number) {
     setInventory(prev => prev.map(i => (i.sku === sku ? { ...i, shop_stock: next } : i)));
+    refreshSheetStatusSoon();
   }
 
   function applyGroupName(groupKey: string, name: string, isOverride: boolean) {
@@ -537,6 +607,44 @@ export default function InventoryDashboard() {
       syncTitle: 'Refresh eBay stock',
     },
   ];
+
+  // Shown only once the sheet sync is switched on (GOOGLE_SHEETS_SYNC_ENABLED).
+  if (sheetStatus && sheetStatus.state !== 'off') {
+    const lastRun = sheetStatus.lastRun;
+    const pendingAge = sheetStatus.oldestPendingAt
+      ? now - new Date(sheetStatus.oldestPendingAt).getTime()
+      : 0;
+    const issue: ChannelSync['issue'] = sheetStatus.configError
+      ? { tone: 'error', text: 'Not configured', detail: sheetStatus.configError }
+      : lastRun && !lastRun.ok
+        ? {
+            tone: 'error',
+            text: `Failed ${formatWhen(new Date(lastRun.createdAt), new Date(now))}`,
+            detail: lastRun.error || undefined,
+          }
+        : sheetStatus.pendingCount > 0 && pendingAge > SHEET_PENDING_WARN_MS
+          ? {
+              tone: 'warn',
+              text: `${plural(sheetStatus.pendingCount, 'edit')} waiting`,
+              detail: 'These DEPO changes have not reached the sheet yet. Press Sync to write them now.',
+            }
+          : null;
+
+    syncChannels.push({
+      key: 'sheet',
+      name: 'Google Sheet',
+      subtitle: sheetStatus.spreadsheetTitle,
+      connected: true,
+      lastSync: sheetStatus.lastSuccessAt ? new Date(sheetStatus.lastSuccessAt) : null,
+      busy: sheetLoading,
+      issue,
+      onSync: triggerSheetSync,
+      syncTitle: 'Write current DEPO, Shopify and FBA figures to the Google Sheet now, and refresh its Sync_Audit tab',
+      link: sheetStatus.spreadsheetUrl
+        ? { label: 'Open', href: sheetStatus.spreadsheetUrl, title: 'Open the spreadsheet in Google Sheets' }
+        : undefined,
+    });
+  }
 
   const tiles: Array<{ key: StatusFilter; value: number; label: string; sub: string; text: string; bar: string }> = [
     { key: 'all', value: stats.skus, label: 'All SKUs', sub: plural(stats.products, 'product'), text: 'text-ink', bar: 'bg-kraft' },
@@ -829,6 +937,7 @@ export default function InventoryDashboard() {
           onSaved={async ({ linesApplied, totalUnits }) => {
             setShowReceive(false);
             await fetchInventory();
+            refreshSheetStatusSoon();
             flash(`Delivery recorded — ${totalUnits} units across ${linesApplied} product${linesApplied === 1 ? '' : 's'}`, 6000);
           }}
         />

@@ -36,8 +36,11 @@ async function snapshot(field: QtyField): Promise<Map<string, number>> {
   return new Map(rows.map(r => [r.sku, r.qty]));
 }
 
-/** Who started the sync, or undefined when the caller is not allowed to. */
-async function actorFor(request: NextRequest): Promise<string | null | undefined> {
+/**
+ * Who started the sync: 'cron' for the scheduler's bearer token, the signed-in
+ * user's email otherwise, or undefined when the caller is not allowed to.
+ */
+export async function requestActor(request: NextRequest): Promise<string | null | undefined> {
   const secret = process.env.CRON_SECRET;
   if (secret && request.headers.get('authorization') === `Bearer ${secret}`) return 'cron';
   const session = await auth();
@@ -64,7 +67,7 @@ export function withSyncLog(opts: Options, handler: Handler): Handler {
   return async (request: NextRequest) => {
     // Unauthorised callers go straight to the handler's own 401, without
     // touching the database on their behalf.
-    const actor = await actorFor(request);
+    const actor = await requestActor(request);
     if (actor === undefined) return handler(request);
 
     const started = Date.now();

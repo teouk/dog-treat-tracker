@@ -3,6 +3,10 @@ import { auth } from '@/auth';
 import { getDb } from '@/lib/db';
 import { ensureSchema } from '@/lib/migrate';
 import { syncWorkbookAfterStockChange } from '@/lib/workbook/auto-sync';
+import { queueSheetWrite } from '@/lib/sheets/hooks';
+
+// Leaves room for the Google Sheet write that runs after the response.
+export const maxDuration = 60;
 
 /**
  * PATCH /api/inventory/:sku — adjust the manually-tracked shop stock.
@@ -77,6 +81,7 @@ export async function PATCH(
       INSERT INTO stock_adjustments (sku, delta, before_qty, after_qty, reason, adjusted_by)
       VALUES (${sku}, ${applied}, ${before}, ${after}, ${reason}, ${actor})
     `;
+    await queueSheetWrite([sku], 'depo-edit', actor);
 
     return NextResponse.json({
       success: true,
@@ -114,6 +119,7 @@ export async function PATCH(
       INSERT INTO stock_adjustments (sku, delta, before_qty, after_qty, reason, adjusted_by)
       VALUES (${sku}, ${value - before}, ${before}, ${value}, ${reason ?? 'set exact'}, ${actor})
     `;
+    await queueSheetWrite([sku], 'depo-edit', actor);
 
     return NextResponse.json({
       success: true,

@@ -12,6 +12,7 @@ import {
 import { deriveVariantLabel } from '@/lib/grouping';
 import { applyAmazonInbound } from '@/lib/outbound';
 import { withSyncLog } from '@/lib/sync-log';
+import { scheduleFullSheetSync } from '@/lib/sheets/hooks';
 
 export const maxDuration = 60;
 
@@ -292,6 +293,7 @@ async function handle(request: NextRequest) {
               fba_reserved      = ${d.reserved},
               fba_unfulfillable = ${d.unfulfillable},
               asin              = COALESCE(NULLIF(${d.asin}, ''), inventory.asin),
+              fnsku             = COALESCE(NULLIF(${d.fnsku}, ''), inventory.fnsku),
               product_name = CASE
                 WHEN (inventory.product_name IS NULL OR inventory.product_name = '') AND ${d.name} != ''
                 THEN ${d.name} ELSE inventory.product_name END,
@@ -367,6 +369,7 @@ async function handle(request: NextRequest) {
       state.stage = 'done';
 
       await sql`UPDATE inventory SET amazon_last_full_sync_at = NOW() WHERE on_amazon = TRUE`;
+      scheduleFullSheetSync('amazon-full', actor);
 
       return NextResponse.json({
         done: true,

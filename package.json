@@ -15,7 +15,10 @@
     "workbook:mirror": "tsx scripts/mirror-workbook-to-onedrive.ts",
     "verify:ebay": "tsx scripts/verify-ebay-match.ts",
     "ebay:relabel": "tsx scripts/ebay-relabel-report.ts",
-    "workbook:import-catalogue": "tsx scripts/import-catalogue-from-workbook.ts"
+    "workbook:import-catalogue": "tsx scripts/import-catalogue-from-workbook.ts",
+    "verify:sheets": "tsx scripts/verify-sheets-sync.ts",
+    "sheets:dry-run": "tsx scripts/sheets-dry-run.ts",
+    "sheets:aliases": "tsx scripts/sheets-aliases.ts"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.1.0",

@@ -3,6 +3,10 @@ import { auth } from '@/auth';
 import { getDb } from '@/lib/db';
 import { ensureSchema } from '@/lib/migrate';
 import { syncWorkbookAfterStockChange } from '@/lib/workbook/auto-sync';
+import { queueSheetWrite } from '@/lib/sheets/hooks';
+
+// Leaves room for the Google Sheet write that runs after the response.
+export const maxDuration = 60;
 
 type ItemInput = { sku: string; quantity: number };
 
@@ -148,6 +152,8 @@ export async function POST(request: NextRequest) {
       (SELECT count(*) FROM upd)::int   AS lines_applied,
       (SELECT COALESCE(SUM(qty), 0) FROM input)::int AS total_units
   ` as Array<{ receipt_id: number; lines_applied: number; total_units: number }>;
+
+  await queueSheetWrite(skus, 'receipt', actor);
 
   return NextResponse.json({
     success: true,

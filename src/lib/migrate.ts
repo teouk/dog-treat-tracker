@@ -198,5 +198,75 @@ export async function ensureSchema(): Promise<void> {
   await sql`CREATE INDEX IF NOT EXISTS idx_sync_runs_created ON sync_runs(created_at DESC)`;
   await sql`CREATE INDEX IF NOT EXISTS idx_sync_run_items_run ON sync_run_items(run_id)`;
 
+  // --- Google Sheets bridge sync (docs/google-sheets-sync.md) ---
+  // Amazon's fulfilment-network SKU, captured from the FBA summaries the stock
+  // sync already fetches. The bridge sheet carries it beside each SKU, so it
+  // is a second, independent way to identify a row.
+  await sql`ALTER TABLE inventory ADD COLUMN IF NOT EXISTS fnsku TEXT`;
+
+  // Confirmed mappings from a bridge-sheet SKU to an app SKU. Nothing is
+  // matched by guesswork: punctuation-only near-misses are suggested in the
+  // Sync_Audit tab and only land here when someone accepts them.
+  // `target_row` pins the authoritative row for a SKU the sheet lists twice,
+  // so a duplicate does not freeze once its stocked row sells down to zero.
+  await sql`
+    CREATE TABLE IF NOT EXISTS sheet_sku_aliases (
+      sheet_sku  TEXT PRIMARY KEY,
+      app_sku    TEXT NOT NULL,
+      target_row INT CHECK (target_row BETWEEN 2 AND 120),
+      note       TEXT,
+      created_by TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `;
+  await sql`ALTER TABLE sheet_sku_aliases ADD COLUMN IF NOT EXISTS target_row INT`;
+
+  // SKUs whose DEPO changed and still need writing to the sheet. Rapid edits
+  // collapse onto one row per SKU; the writer reads the current value from
+  // `inventory` at write time, so the queue never carries a stale figure.
+  await sql`
+    CREATE TABLE IF NOT EXISTS sheet_sync_pending (
+      sku       TEXT PRIMARY KEY,
+      queued_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      trigger   TEXT
+    )
+  `;
+  await sql`ALTER TABLE sheet_sync_pending ADD COLUMN IF NOT EXISTS trigger TEXT`;
+
+  // A one-row lease that serialises every write to the sheet across
+  // serverless instances. Advisory locks cannot do this: the HTTP driver
+  // opens a fresh session per query, so a session lock would not outlive it.
+  await sql`
+    CREATE TABLE IF NOT EXISTS sheet_sync_lock (
+      id         INT PRIMARY KEY CHECK (id = 1),
+      holder     TEXT,
+      expires_at TIMESTAMPTZ NOT NULL
+    )
+  `;
+
+  // Kept apart from sync_runs, whose readers assume a sales channel.
+  await sql`
+    CREATE TABLE IF NOT EXISTS sheet_sync_runs (
+      id                BIGSERIAL PRIMARY KEY,
+      kind              TEXT NOT NULL,
+      trigger           TEXT NOT NULL,
+      triggered_by      TEXT,
+      spreadsheet_id    TEXT,
+      spreadsheet_title TEXT,
+      ok                BOOLEAN NOT NULL,
+      matched_rows      INT,
+      unmatched_rows    INT,
+      unlisted_skus     INT,
+      rows_changed      INT,
+      cells_written     INT,
+      skus              TEXT[],
+      error             TEXT,
+      db_read_at        TIMESTAMPTZ,
+      elapsed_ms        INT,
+      created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `;
+  await sql`CREATE INDEX IF NOT EXISTS idx_sheet_sync_runs_created ON sheet_sync_runs(created_at DESC)`;
+
   migrationRan = true;
 }
