@@ -1,4 +1,4 @@
-import { after } from 'next/server';
+import { after, type NextRequest } from 'next/server';
 import { getSheetsConfig } from './config';
 import { dbNow, enqueue } from './queue';
 import { flushSheetQueue, runFullSheetSync } from './sync';
@@ -51,4 +51,14 @@ export function scheduleFullSheetSync(trigger: string, actor: string | null): vo
       console.error('[sheets] scheduled sheet sync crashed:', e instanceof Error ? e.message : e);
     }
   });
+}
+
+/**
+ * `?sheet=skip` on a channel sync route: the caller ("Sync all" in the app)
+ * runs one full sheet sync itself after every channel has finished, so the
+ * per-channel background sync would only write the same cells again.
+ * Without the flag the routes behave exactly as before.
+ */
+export function sheetSyncSkipped(request: NextRequest): boolean {
+  return request.nextUrl.searchParams.get('sheet') === 'skip';
 }

@@ -99,6 +99,22 @@ export const IconClock = (p: P) => (
   <Base {...p}><circle cx="12" cy="12" r="8.5" /><path d="M12 7.5V12l3 2" /></Base>
 );
 
+export const IconExternal = (p: P) => (
+  <Base {...p}><path d="M14 4h6v6" /><path d="M20 4l-9 9" /><path d="M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4" /></Base>
+);
+
+export const IconUndo = (p: P) => (
+  <Base {...p}><path d="M9 14 4 9l5-5" /><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" /></Base>
+);
+
+export const IconEyeOff = (p: P) => (
+  <Base {...p}>
+    <path d="M3 3l18 18" /><path d="M10.6 10.6a2 2 0 0 0 2.8 2.8" />
+    <path d="M9.9 5.1A10 10 0 0 1 12 5c5 0 9 4.5 10 7a13 13 0 0 1-2.4 3.4" />
+    <path d="M6.6 6.6C4.3 8 2.6 10.2 2 12c1 2.5 5 7 10 7a9.7 9.7 0 0 0 5.4-1.6" />
+  </Base>
+);
+
 /** Indeterminate progress ring, for in-flight syncs and saves. */
 export function Spinner({ size = 14, className = '' }: { size?: number; className?: string }) {
   return (

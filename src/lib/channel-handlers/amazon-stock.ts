@@ -4,7 +4,7 @@ import { runFastSync, NoSkusError } from '@/lib/sync';
 import { AmazonAuthError } from '@/lib/amazon';
 import { syncWorkbookAfterStockChange } from '@/lib/workbook/auto-sync';
 import { withSyncLog } from '@/lib/sync-log';
-import { scheduleFullSheetSync } from '@/lib/sheets/hooks';
+import { scheduleFullSheetSync, sheetSyncSkipped } from '@/lib/sheets/hooks';
 
 /**
  * Amazon FBA stock refresh, as served by GET /api/sync (the in-app button)
@@ -33,7 +33,7 @@ export function createAmazonStockHandler({ sheetSync }: { sheetSync: boolean }) 
         isCron ? 'nightly Amazon sync' : 'Amazon fast sync',
         isCron ? 'cron' : null,
       );
-      if (sheetSync) scheduleFullSheetSync(isCron ? 'cron' : 'amazon-stock', actor);
+      if (sheetSync && !sheetSyncSkipped(request)) scheduleFullSheetSync(isCron ? 'cron' : 'amazon-stock', actor);
       return NextResponse.json({ ...result, triggeredBy: isCron ? 'cron' : 'user', workbook });
     } catch (err) {
       if (err instanceof NoSkusError) {

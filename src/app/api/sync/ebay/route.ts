@@ -1,5 +1,5 @@
 export const dynamic = 'force-dynamic';
-import { NextResponse } from 'next/server';
+import { NextResponse, type NextRequest } from 'next/server';
 import { auth } from '@/auth';
 import { getDb } from '@/lib/db';
 import { ensureSchema } from '@/lib/migrate';
@@ -7,7 +7,7 @@ import { getEbayAccessToken, fetchActiveListings, isEbayConnected, EBAY_ENVIRONM
 import { buildSkuIndex, suggestMatch, type SkuCandidate } from '@/lib/ebay-match';
 import { syncWorkbookAfterStockChange } from '@/lib/workbook/auto-sync';
 import { withSyncLog } from '@/lib/sync-log';
-import { scheduleFullSheetSync } from '@/lib/sheets/hooks';
+import { scheduleFullSheetSync, sheetSyncSkipped } from '@/lib/sheets/hooks';
 
 export const maxDuration = 60;
 
@@ -22,7 +22,7 @@ export const maxDuration = 60;
  * worth checking. That report is what drives relabelling the listings in eBay,
  * after which they match exactly and need no special handling.
  */
-async function handle() {
+async function handle(request: NextRequest) {
   const session = await auth();
   if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
@@ -137,7 +137,7 @@ async function handle() {
 
     // eBay feeds no sheet column, but a full pass after any channel sync
     // keeps the sheet and its audit tab reconciled with the database.
-    scheduleFullSheetSync('ebay', session.user?.email || null);
+    if (!sheetSyncSkipped(request)) scheduleFullSheetSync('ebay', session.user?.email || null);
 
     return NextResponse.json({
       success: true,

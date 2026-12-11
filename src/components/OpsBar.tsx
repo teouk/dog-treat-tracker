@@ -1,0 +1,216 @@
+'use client';
+import { Fragment, useId } from 'react';
+import Menu, { type MenuItem } from '@/components/Menu';
+import { IconAlert, IconChevronDown, IconExternal, IconPallet, IconRefresh, Spinner } from '@/components/Icons';
+import { formatExact, formatShort } from '@/lib/format';
+
+export type ChannelPill = {
+  key: 'amazon' | 'shopify' | 'ebay' | 'sheet';
+  /** Pill label: "FBA", "Shopify", "eBay", "Sheet". */
+  name: string;
+  /** Tooltip heading: "Amazon FBA stock", "Google Sheet". */
+  fullName: string;
+  connected: boolean;
+  installHref?: string;
+  lastSync: Date | null;
+  busy: boolean;
+  /** Waiting for its turn in a Sync all run. */
+  queued?: boolean;
+  /** Replaces the time: a failed sync, a stalled nightly job, edits waiting. */
+  issue?: { tone: 'error' | 'warn'; short: string; detail: string } | null;
+  /** Never truncated, e.g. "STAGING" for the staging spreadsheet. */
+  badge?: string | null;
+  /** Extra tooltip lines. */
+  notes?: string[];
+  link?: { href: string; label: string };
+};
+
+export type SyncAllState = {
+  onClick: () => void;
+  disabled: boolean;
+  running: { label: string; step: number; total: number } | null;
+  title: string;
+};
+
+const TONE_TEXT = { ok: 'text-ink-2', warn: 'font-medium text-low', error: 'font-medium text-out' } as const;
+
+function Pill({ c, now }: { c: ChannelPill; now: number }) {
+  const tipId = useId();
+
+  if (!c.connected) {
+    return (
+      <a
+        href={c.installHref}
+        title={`${c.fullName} is not connected. Connect it to sync its stock.`}
+        className="inline-flex h-8 items-center gap-1.5 rounded-md px-2 text-[13px] transition-colors hover:bg-raised"
+      >
+        <span aria-hidden className="h-2 w-2 rounded-full border border-ink-3" />
+        <span className="font-semibold text-ink-2">{c.name}</span>
+        <span className="font-semibold text-kraft">Connect</span>
+      </a>
+    );
+  }
+
+  const tone = c.busy || c.queued ? 'ok' : c.issue?.tone ?? 'ok';
+  const dot = c.busy
+    ? <Spinner size={10} className="text-kraft" />
+    : c.queued
+      ? <span className="h-2 w-2 rounded-full border border-kraft" />
+      : c.issue
+        ? <span className={`h-2 w-2 rounded-full ${c.issue.tone === 'error' ? 'bg-out' : 'bg-low'}`} />
+        : c.lastSync
+          ? <span className="h-2 w-2 rounded-full bg-ok" />
+          : <span className="h-2 w-2 rounded-full bg-low" />;
+
+  const text = c.busy
+    ? 'Syncing…'
+    : c.queued
+      ? 'Next'
+      : c.issue
+        ? c.issue.short
+        : c.lastSync
+          ? formatShort(c.lastSync, new Date(now))
+          : 'Never';
+
+  return (
+    // Positioned from `sm` up only: on a phone the tooltip spans the whole bar.
+    <div className="group/pill flex items-center sm:relative">
+      <span
+        tabIndex={0}
+        aria-describedby={tipId}
+        className="inline-flex h-8 cursor-default items-center gap-1.5 rounded-md px-2 text-[13px] outline-none transition-colors hover:bg-raised focus-visible:bg-raised focus-visible:shadow-[inset_0_0_0_1px_var(--kraft)]"
+      >
+        <span aria-hidden className="grid w-2.5 shrink-0 place-items-center">{dot}</span>
+        <span className="font-semibold text-ink">{c.name}</span>
+        {c.badge && (
+          <span className="shrink-0 rounded bg-[color-mix(in_oklab,var(--low)_18%,transparent)] px-1 py-px text-[10px] font-bold leading-4 tracking-wide text-low">
+            {c.badge}
+          </span>
+        )}
+        <span className={`whitespace-nowrap ${TONE_TEXT[tone]}`}>{text}</span>
+      </span>
+
+      {c.link && (
+        <a
+          href={c.link.href}
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label={c.link.label}
+          title={c.link.label}
+          className="-ml-1 grid h-7 w-7 shrink-0 place-items-center rounded text-ink-3 transition-colors hover:bg-raised hover:text-kraft"
+        >
+          <IconExternal size={14} />
+        </a>
+      )}
+
+      <div
+        id={tipId}
+        role="tooltip"
+        className="pointer-events-none absolute inset-x-0 top-full z-40 mt-1.5 hidden space-y-1 rounded-lg border border-line bg-raised p-3 text-xs leading-relaxed text-ink-2 shadow-lift group-hover/pill:block group-focus-within/pill:block sm:inset-x-auto sm:left-0 sm:w-80"
+      >
+        <p className="text-sm font-semibold text-ink">{c.fullName}</p>
+        <p>
+          {c.busy
+            ? 'Syncing now…'
+            : c.queued
+              ? 'Waiting its turn in Sync all.'
+              : c.lastSync
+                ? <>Last synced {formatExact(c.lastSync)}</>
+                : 'Never synced.'}
+        </p>
+        {c.issue && (
+          <p className={c.issue.tone === 'error' ? 'font-medium text-out' : 'font-medium text-low'}>{c.issue.detail}</p>
+        )}
+        {c.notes?.map(n => <p key={n}>{n}</p>)}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * The operations bar: where each channel stands, one action that brings them
+ * all up to date, the individual syncs behind its menu, and Receive delivery.
+ * Filters live in the bar below; nothing here changes what the table shows.
+ */
+export default function OpsBar({ channels, now, syncAll, menuItems, onReceive }: {
+  channels: ChannelPill[];
+  now: number;
+  syncAll: SyncAllState;
+  menuItems: MenuItem[];
+  onReceive: () => void;
+}) {
+  const r = syncAll.running;
+  const quiet =
+    'border border-line bg-surface text-[13px] font-semibold text-ink transition-colors hover:border-kraft disabled:cursor-not-allowed disabled:opacity-60';
+
+  return (
+    <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+      <div
+        role="group"
+        aria-label="Channel sync status"
+        className="relative flex min-h-11 min-w-0 flex-1 flex-wrap items-center gap-y-0.5 rounded-lg border border-line bg-surface px-1 py-1"
+      >
+        {channels.map((c, i) => (
+          <Fragment key={c.key}>
+            {i > 0 && <span aria-hidden className="mx-0.5 hidden h-4 w-px bg-line-soft sm:block" />}
+            <Pill c={c} now={now} />
+          </Fragment>
+        ))}
+      </div>
+
+      <div className="flex gap-2">
+        {/* On phones the menu hangs from the whole split button, so it stays on screen. */}
+        <div className="relative flex flex-1 sm:flex-none">
+          <button
+            onClick={syncAll.onClick}
+            disabled={syncAll.disabled}
+            title={syncAll.title}
+            aria-label={r ? `Syncing ${r.label}, step ${r.step} of ${r.total}` : undefined}
+            className={`${quiet} inline-flex h-11 min-w-[8.5rem] flex-1 items-center justify-center gap-2 rounded-l-lg px-3.5 sm:flex-none`}
+          >
+            {r ? <Spinner size={14} className="text-kraft" /> : <IconRefresh size={16} />}
+            {r ? (
+              <span className="whitespace-nowrap">
+                {r.label} <span className="font-medium text-ink-3">{r.step}/{r.total}</span>
+              </span>
+            ) : 'Sync all'}
+          </button>
+          <Menu
+            label="More sync actions"
+            title="Sync one channel, run a full Amazon refresh, or open the sheet"
+            items={menuItems}
+            rootClassName="sm:relative"
+            panelClassName="left-0 sm:left-auto sm:right-0"
+            buttonClassName={`${quiet} grid h-11 w-10 place-items-center rounded-r-lg border-l-0 text-ink-2 aria-expanded:bg-raised`}
+          >
+            <IconChevronDown size={16} />
+          </Menu>
+        </div>
+
+        <button
+          onClick={onReceive}
+          className="inline-flex h-11 flex-1 items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-kraft px-3 text-sm font-semibold text-kraft-ink transition-colors hover:bg-kraft-strong sm:flex-none sm:px-4"
+        >
+          <IconPallet size={18} className="hidden sm:block" />
+          Receive delivery
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** Shown under the bar when the nightly Amazon job has quietly stopped. */
+export function StaleWarning({ days }: { days: number }) {
+  return (
+    <p
+      role="alert"
+      className="flex items-start gap-2 rounded-lg border border-[color-mix(in_oklab,var(--out)_40%,var(--line))] bg-[color-mix(in_oklab,var(--out)_9%,var(--surface))] px-4 py-2.5 text-sm text-ink"
+    >
+      <IconAlert size={16} className="mt-0.5 shrink-0 text-out" />
+      <span>
+        Amazon stock hasn’t updated in {days} days, so the nightly sync is failing. Press
+        Sync all to see why.
+      </span>
+    </p>
+  );
+}

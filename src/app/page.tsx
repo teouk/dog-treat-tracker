@@ -3,24 +3,26 @@ import { createContext, useContext, useEffect, useMemo, useRef, useState } from 
 import { useSession } from 'next-auth/react';
 import Login from '@/components/Login';
 import AppHeader, { PageSpinner } from '@/components/AppHeader';
-import StockAdjuster from '@/components/StockAdjuster';
 import GroupNameEditor from '@/components/GroupNameEditor';
 import BulkReceiveModal from '@/components/BulkReceiveModal';
 import SettingsDialog from '@/components/SettingsDialog';
-import SyncRail, { StaleWarning, type ChannelSync } from '@/components/SyncRail';
+import StockAdjuster, { type DepoSave } from '@/components/StockAdjuster';
+import OpsBar, { StaleWarning, type ChannelPill } from '@/components/OpsBar';
+import type { MenuItem } from '@/components/Menu';
 import Toast, { type Notice, type NoticeTone } from '@/components/Toast';
 import {
-  IconChevron, IconCollapse, IconExpand, IconPallet, IconPencil, IconSearch,
-  IconSettings, IconSortAsc, IconSortDesc, IconX, Spinner,
+  IconChevron, IconCollapse, IconExpand, IconExternal, IconEyeOff, IconLayers, IconPencil,
+  IconRefresh, IconSearch, IconSettings, IconSortAsc, IconSortDesc, IconX, Spinner,
 } from '@/components/Icons';
 import {
   type InventoryItem, type Channel, type StatusFilter, type Status, type ProductGroup,
   LOW_STOCK_THRESHOLD, statusOf, totalStock, buildGroups,
 } from '@/lib/inventory-view';
 import { count, formatWhen, plural } from '@/lib/format';
+import { displayName } from '@/lib/product-name';
 import { useNow } from '@/lib/use-now';
 
-type SortKey = 'name-asc' | 'name-desc' | 'stock-asc' | 'stock-desc';
+type SortKey = 'priority' | 'name-asc' | 'name-desc' | 'stock-asc' | 'stock-desc';
 
 /** GET /api/sheets/status — see src/lib/sheets/sync.ts. */
 type SheetStatus = {
@@ -28,6 +30,7 @@ type SheetStatus = {
   configError: string | null;
   spreadsheetUrl: string | null;
   spreadsheetTitle: string | null;
+  tabName?: string | null;
   lastRun: { ok: boolean; error: string | null; createdAt: string } | null;
   lastSuccessAt: string | null;
   pendingCount: number;
@@ -38,11 +41,45 @@ type SheetStatus = {
 const SHEET_PENDING_WARN_MS = 60_000;
 
 const SORTS: Array<{ key: SortKey; label: string }> = [
+  { key: 'priority', label: 'Priority (low first)' },
   { key: 'name-asc', label: 'Name A–Z' },
   { key: 'name-desc', label: 'Name Z–A' },
-  { key: 'stock-asc', label: 'Lowest stock first' },
-  { key: 'stock-desc', label: 'Highest stock first' },
+  { key: 'stock-asc', label: 'Stock low–high' },
+  { key: 'stock-desc', label: 'Stock high–low' },
 ];
+
+const SORT_STORAGE_KEY = 'inv.sort';
+
+/** The sort chosen last time on this device, or Priority. */
+function storedSort(): SortKey {
+  try {
+    const v = window.localStorage.getItem(SORT_STORAGE_KEY);
+    if (SORTS.some(s => s.key === v)) return v as SortKey;
+  } catch {
+    // No storage (private window, server render): use the default.
+  }
+  return 'priority';
+}
+
+/**
+ * Priority order: what needs action first. Low stock is the reorder list, so
+ * it leads (lowest first); healthy stock follows; out of stock goes last —
+ * by default it is hidden altogether.
+ */
+const RANK: Record<Status, number> = { low: 0, in: 1, out: 2 };
+const rankOf = (i: InventoryItem) => RANK[statusOf(totalStock(i))];
+
+function byPriority(a: InventoryItem, b: InventoryItem) {
+  const ra = rankOf(a), rb = rankOf(b);
+  if (ra !== rb) return ra - rb;
+  return ra === RANK.low ? totalStock(a) - totalStock(b) : 0;
+}
+
+type StepResult = { message: string; short: string };
+type ChannelKey = ChannelPill['key'];
+
+/** Muted zero: present, but quieter than any real stock figure. */
+const ZERO = 'text-ink-3 opacity-50';
 
 const STATUS_STYLES: Record<Status, { text: string; bg: string; tint: string; label: string }> = {
   in:  { text: 'text-ok',  bg: 'bg-ok',  tint: 'bg-[color-mix(in_oklab,var(--ok)_13%,transparent)]',  label: 'In stock' },
@@ -91,10 +128,10 @@ function Flash({ value, className = '' }: { value: number; className?: string })
   return <span ref={ref} className={`-mx-1 rounded px-1 ${className}`}>{count(value)}</span>;
 }
 
-/** A read-only channel figure. Zero stays legible — it is information. */
+/** A read-only channel figure: crisp when there is stock, muted at zero. */
 function Num({ value }: { value: number }) {
   return (
-    <span className={`text-sm ${value === 0 ? 'text-ink-3' : 'font-medium text-ink-2'}`}>
+    <span className={`text-sm ${value === 0 ? ZERO : 'font-medium text-ink'}`}>
       <Flash value={value} />
     </span>
   );
@@ -113,7 +150,9 @@ export default function InventoryDashboard() {
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [channel, setChannel] = useState<Channel>('all');
-  const [sort, setSort] = useState<SortKey>('name-asc');
+  const [sort, setSort] = useState<SortKey>(storedSort);
+  // On by default every visit: the page opens on stock that needs action.
+  const [hideOut, setHideOut] = useState(true);
   const [shopifyConnected, setShopifyConnected] = useState(false);
   const [ebayConnected, setEbayConnected] = useState(false);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -122,8 +161,16 @@ export default function InventoryDashboard() {
   const [deductAmazon, setDeductAmazon] = useState(true);
   const [sheetStatus, setSheetStatus] = useState<SheetStatus | null>(null);
   const [sheetLoading, setSheetLoading] = useState(false);
+  /** The last manual sync error per channel, shown on its pill until a sync succeeds. */
+  const [syncErrors, setSyncErrors] = useState<Partial<Record<ChannelKey, string>>>({});
+  /** Progress of a Sync all run; `pending` are the channels still to go. */
+  const [syncAllRun, setSyncAllRun] = useState<{ label: string; step: number; total: number; pending: ChannelKey[] } | null>(null);
+  const [editNotice, setEditNotice] = useState<Notice | null>(null);
 
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const editTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** The DEPO save the Undo button and ⌘Z would reverse. */
+  const undoable = useRef<DepoSave | null>(null);
   const sheetTimers = useRef<Array<ReturnType<typeof setTimeout>>>([]);
   const searchRef = useRef<HTMLInputElement>(null);
 
@@ -213,29 +260,68 @@ export default function InventoryDashboard() {
 
   useEffect(() => () => sheetTimers.current.forEach(clearTimeout), []);
 
-  /** "Sync" on the Google Sheet segment: a full reconciliation, awaited. */
-  async function triggerSheetSync() {
-    setSheetLoading(true);
-    progress('Writing stock to the Google Sheet…');
+  function setSyncError(key: ChannelKey, error: string | null) {
+    setSyncErrors(prev => {
+      const next = { ...prev };
+      if (error) next[key] = error;
+      else delete next[key];
+      return next;
+    });
+  }
+
+  /**
+   * Run one channel's sync and record how it went on that channel's pill.
+   * Throws on failure, with the message to show.
+   */
+  async function runStep(key: ChannelKey, setBusy: (b: boolean) => void, core: () => Promise<StepResult>) {
+    setBusy(true);
+    try {
+      const result = await core();
+      setSyncError(key, null);
+      return result;
+    } catch (e) {
+      const message = e instanceof Error ? e.message : 'Sync failed';
+      setSyncError(key, message);
+      throw new Error(message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** A full reconciliation of the Google Sheet, awaited. */
+  async function sheetSyncCore(): Promise<StepResult> {
     try {
       const res = await fetch('/api/sheets/sync', { method: 'POST' });
       const body = await res.json().catch(() => ({}));
       if (res.status === 202) {
-        flash(body.reason ? `Sheet: ${body.reason}` : 'Sheet sync queued', 6000);
-      } else if (!res.ok) {
-        throw new Error(body.error || 'Sheet sync failed');
-      } else {
-        const bits = [`${body.cellsWritten || 0} cells in ${body.rowsChanged || 0} rows`];
-        if (body.unmatchedRows) bits.push(`${body.unmatchedRows} unmatched`);
-        if (body.unlistedSkus) bits.push(`${body.unlistedSkus} stocked SKUs not in the sheet`);
-        if (body.outsideValuation) bits.push(`${body.outsideValuation} rows outside valuation`);
-        flash(`Sheet updated — ${bits.join(' · ')}`, 8000);
+        return {
+          message: body.reason ? `Sheet: ${body.reason}` : 'Sheet sync queued',
+          short: 'Sheet queued',
+        };
       }
-    } catch (e) {
-      flash(e instanceof Error ? e.message : 'Sheet sync failed', 15000, 'error');
+      if (!res.ok) throw new Error(body.error || 'Sheet sync failed');
+      const bits = [`${body.cellsWritten || 0} cells in ${body.rowsChanged || 0} rows`];
+      if (body.unmatchedRows) bits.push(`${body.unmatchedRows} unmatched`);
+      if (body.unlistedSkus) bits.push(`${body.unlistedSkus} stocked SKUs not in the sheet`);
+      if (body.outsideValuation) bits.push(`${body.outsideValuation} rows outside valuation`);
+      return {
+        message: `Sheet updated — ${bits.join(' · ')}`,
+        short: `Sheet ${body.cellsWritten || 0} cells`,
+      };
+    } finally {
+      await fetchSheetStatus();
     }
-    await fetchSheetStatus();
-    setSheetLoading(false);
+  }
+
+  /** "Sync Google Sheet" in the sync menu. */
+  async function triggerSheetSync() {
+    progress('Writing stock to the Google Sheet…');
+    try {
+      const r = await runStep('sheet', setSheetLoading, sheetSyncCore);
+      flash(r.message, 8000);
+    } catch (e) {
+      flash((e as Error).message, 15000, 'error');
+    }
   }
 
   /** An in-flight message that stays until the work finishes. */
@@ -263,33 +349,33 @@ export default function InventoryDashboard() {
    * made the old button appear to hang for minutes; they change rarely and are
    * handled by the full refresh and the nightly cron instead.
    */
-  async function runAmazonStockRefresh() {
-    setAmazonLoading(true);
-    progress('Refreshing Amazon stock…');
+  async function amazonStockCore(skipSheet: boolean): Promise<StepResult> {
+    const res = await fetch(skipSheet ? '/api/sync?sheet=skip' : '/api/sync');
+    const body = await res.json().catch(() => ({}));
 
-    try {
-      const res = await fetch('/api/sync');
-      const body = await res.json().catch(() => ({}));
-
-      if (!res.ok) {
-        throw new Error(
-          body.error === 'NO_SKUS'
-            ? 'No Amazon SKUs known yet — run a Full refresh first.'
-            : body.message || body.error || 'Sync failed'
-        );
-      }
-
-      await fetchInventory();
-      refreshSheetStatusSoon();
-      const seconds = ((body.elapsedMs || 0) / 1000).toFixed(1);
-      const bits = [`${body.updated || 0} SKUs in ${seconds}s`];
-      if (body.failedBatches) bits.push(`${body.failedBatches} batch(es) failed`);
-      flash(`Amazon stock refreshed — ${bits.join(', ')}`);
-    } catch (e) {
-      flash(e instanceof Error ? e.message : 'Sync failed', 15000, 'error');
+    if (!res.ok) {
+      throw new Error(
+        body.error === 'NO_SKUS'
+          ? 'No Amazon SKUs known yet — run a Full refresh first.'
+          : body.message || body.error || 'Sync failed'
+      );
     }
 
-    setAmazonLoading(false);
+    await fetchInventory();
+    if (!skipSheet) refreshSheetStatusSoon();
+    const seconds = ((body.elapsedMs || 0) / 1000).toFixed(1);
+    const bits = [`${body.updated || 0} SKUs in ${seconds}s`];
+    if (body.failedBatches) bits.push(`${body.failedBatches} batch(es) failed`);
+    return { message: `Amazon stock refreshed — ${bits.join(', ')}`, short: `FBA ${body.updated || 0} SKUs` };
+  }
+
+  async function runAmazonStockRefresh() {
+    progress('Refreshing Amazon stock…');
+    try {
+      flash((await runStep('amazon', setAmazonLoading, () => amazonStockCore(false))).message);
+    } catch (e) {
+      flash((e as Error).message, 15000, 'error');
+    }
   }
 
   /**
@@ -345,63 +431,110 @@ export default function InventoryDashboard() {
       }
 
       if (!done) flash('Sync did not finish. Run it again to resume.', 6000, 'error');
+      else setSyncError('amazon', null);
     } catch (e) {
-      flash(e instanceof Error ? e.message : 'Sync failed', 15000, 'error');
+      const message = e instanceof Error ? e.message : 'Sync failed';
+      setSyncError('amazon', `Full refresh: ${message}`);
+      flash(message, 15000, 'error');
     }
 
     setFullSyncLoading(false);
   }
 
+  async function shopifyCore(skipSheet: boolean): Promise<StepResult> {
+    const res = await fetch(skipSheet ? '/api/sync/shopify?sheet=skip' : '/api/sync/shopify');
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(body.error || 'Sync failed');
+    await fetchInventory();
+    if (!skipSheet) refreshSheetStatusSoon();
+    return {
+      message: `Synced ${body.upserted || 0} variants across ${body.grouped || 0} products`,
+      short: `Shopify ${body.upserted || 0} variants`,
+    };
+  }
+
   async function triggerShopifySync() {
-    setShopifyLoading(true);
     progress('Syncing Shopify…');
     try {
-      const res = await fetch('/api/sync/shopify');
-      const body = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(body.error || 'Sync failed');
-      await fetchInventory();
-      refreshSheetStatusSoon();
-      flash(`Synced ${body.upserted || 0} variants across ${body.grouped || 0} products`);
+      flash((await runStep('shopify', setShopifyLoading, () => shopifyCore(false))).message);
     } catch (e) {
-      flash(e instanceof Error ? e.message : 'Sync failed', 5000, 'error');
+      flash((e as Error).message, 5000, 'error');
     }
-    setShopifyLoading(false);
+  }
+
+  async function ebayCore(skipSheet: boolean): Promise<StepResult> {
+    const res = await fetch(skipSheet ? '/api/sync/ebay?sheet=skip' : '/api/sync/ebay');
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(body.message || body.error || 'Sync failed');
+    await fetchInventory();
+    if (!skipSheet) refreshSheetStatusSoon();
+
+    const bits = [`${body.matched || 0} matched`];
+    if (body.unmatchedCount) bits.push(`${body.unmatchedCount} unmatched`);
+    if (body.duplicateCount) bits.push(`${body.duplicateCount} on multiple listings`);
+    if (body.clearedStale) bits.push(`${body.clearedStale} cleared`);
+
+    if (body.duplicates?.length) {
+      console.warn(
+        `[ebay] ${body.duplicates.length} SKU(s) are listed more than once. eBay sells ` +
+        'from each listing independently, so these quantities are sums and may oversell:'
+      );
+      console.table(body.duplicates);
+    }
+
+    // The unmatched list is the working document for relabelling listings in
+    // eBay, and is far too long to read in a toast.
+    if (body.unmatched?.length) {
+      console.table(body.unmatched);
+      console.info('[ebay] full unmatched list logged above — see docs/ebay-sync.md');
+    }
+
+    return {
+      message: `eBay: ${bits.join(', ')} of ${body.listingsReturned || 0} listings`,
+      short: `eBay ${body.matched || 0} matched`,
+    };
   }
 
   async function triggerEbaySync() {
-    setEbayLoading(true);
     progress('Syncing eBay…');
     try {
-      const res = await fetch('/api/sync/ebay');
-      const body = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(body.message || body.error || 'Sync failed');
-      await fetchInventory();
-      refreshSheetStatusSoon();
-
-      const bits = [`${body.matched || 0} matched`];
-      if (body.unmatchedCount) bits.push(`${body.unmatchedCount} unmatched`);
-      if (body.duplicateCount) bits.push(`${body.duplicateCount} on multiple listings`);
-      if (body.clearedStale) bits.push(`${body.clearedStale} cleared`);
-      flash(`eBay: ${bits.join(', ')} of ${body.listingsReturned || 0} listings`, 9000);
-
-      if (body.duplicates?.length) {
-        console.warn(
-          `[ebay] ${body.duplicates.length} SKU(s) are listed more than once. eBay sells ` +
-          'from each listing independently, so these quantities are sums and may oversell:'
-        );
-        console.table(body.duplicates);
-      }
-
-      // The unmatched list is the working document for relabelling listings in
-      // eBay, and is far too long to read in a toast.
-      if (body.unmatched?.length) {
-        console.table(body.unmatched);
-        console.info('[ebay] full unmatched list logged above — see docs/ebay-sync.md');
-      }
+      flash((await runStep('ebay', setEbayLoading, () => ebayCore(false))).message, 9000);
     } catch (e) {
-      flash(e instanceof Error ? e.message : 'Sync failed', 15000, 'error');
+      flash((e as Error).message, 15000, 'error');
     }
-    setEbayLoading(false);
+  }
+
+  /**
+   * Sync all: Amazon stock, Shopify, eBay, then one Google Sheet write.
+   *
+   * The channel calls carry `?sheet=skip` so none of them schedules its own
+   * sheet sync; the single awaited sheet step at the end sees all of them.
+   * Like the daily cron, a failing step does not stop the ones after it.
+   */
+  async function syncAll() {
+    const steps: Array<{ key: ChannelKey; label: string; setBusy: (b: boolean) => void; core: () => Promise<StepResult> }> = [
+      { key: 'amazon', label: 'Amazon', setBusy: setAmazonLoading, core: () => amazonStockCore(true) },
+    ];
+    if (shopifyConnected) steps.push({ key: 'shopify', label: 'Shopify', setBusy: setShopifyLoading, core: () => shopifyCore(true) });
+    if (ebayConnected) steps.push({ key: 'ebay', label: 'eBay', setBusy: setEbayLoading, core: () => ebayCore(true) });
+    if (sheetStatus?.state === 'ready') steps.push({ key: 'sheet', label: 'Sheet', setBusy: setSheetLoading, core: sheetSyncCore });
+
+    const done: string[] = [];
+    const failed: string[] = [];
+    for (let i = 0; i < steps.length; i++) {
+      const step = steps[i];
+      setSyncAllRun({ label: step.label, step: i + 1, total: steps.length, pending: steps.slice(i + 1).map(s => s.key) });
+      progress(`Syncing ${step.label}… (${i + 1} of ${steps.length})`);
+      try {
+        done.push((await runStep(step.key, step.setBusy, step.core)).short);
+      } catch (e) {
+        failed.push(`${step.label}: ${(e as Error).message}`);
+      }
+    }
+    setSyncAllRun(null);
+
+    if (failed.length === 0) flash(`All synced — ${done.join(' · ')}`, 8000);
+    else flash(`Synced ${done.length} of ${steps.length}. ${failed.join(' · ')}`, 15000, 'error');
   }
 
   // Confirmation happens in the settings dialog before either of these runs.
@@ -436,6 +569,91 @@ export default function InventoryDashboard() {
     refreshSheetStatusSoon();
   }
 
+  /** The DEPO toast: its own slot, so it never replaces a running sync's progress. */
+  function showEdit(n: Notice, ms: number) {
+    if (editTimer.current) clearTimeout(editTimer.current);
+    setEditNotice(n);
+    editTimer.current = setTimeout(() => {
+      setEditNotice(null);
+      undoable.current = null;
+    }, ms);
+  }
+
+  function dismissEdit() {
+    if (editTimer.current) clearTimeout(editTimer.current);
+    setEditNotice(null);
+    undoable.current = null;
+  }
+
+  const sheetReady = sheetStatus?.state === 'ready';
+
+  /** After every DEPO save: what changed, and a way to take it back. */
+  function onDepoSaved(save: DepoSave) {
+    undoable.current = save;
+    const mac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.userAgent);
+    showEdit({
+      text: `${save.sku} · DEPO ${count(save.before)} → ${count(save.after)}`,
+      tone: 'done',
+      detail: sheetReady ? 'Syncing to Sheet' : undefined,
+      action: { label: 'Undo', onClick: () => void undoLast(), shortcut: mac ? '⌘Z' : 'Ctrl+Z' },
+    }, 6000);
+  }
+
+  /**
+   * Put the last saved DEPO figure back. Sent as an absolute set through the
+   * same endpoint, so it is logged in History (reason "Undo") and queued for
+   * the Google Sheet like any other edit.
+   */
+  async function undoLast() {
+    const save = undoable.current;
+    if (!save) return;
+    undoable.current = null; // one undo per save, however fast the clicks
+    showEdit({ text: `Undoing ${save.sku}…`, tone: 'working' }, 15000);
+    try {
+      const res = await fetch(`/api/inventory/${encodeURIComponent(save.sku)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ shop_stock: save.before, reason: 'Undo' }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Undo failed');
+      applyStock(save.sku, Number(data.shop_stock));
+      showEdit({
+        text: `Undone: ${save.sku} · DEPO back to ${count(Number(data.shop_stock))}`,
+        tone: 'done',
+        detail: sheetReady ? 'Syncing to Sheet' : undefined,
+      }, 4000);
+    } catch (e) {
+      showEdit({ text: `${save.sku}: ${e instanceof Error ? e.message : 'Undo failed'}`, tone: 'error' }, 10000);
+    }
+  }
+
+  // ⌘Z / Ctrl+Z undoes the last DEPO save while its toast is showing, unless
+  // the cursor is in a field with typing to undo. Enter moves focus to the
+  // next DEPO cell, so an untouched DEPO cell does not count.
+  useEffect(() => {
+    if (!editNotice?.action) return;
+    function onKey(e: KeyboardEvent) {
+      if (e.key.toLowerCase() !== 'z' || !(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey) return;
+      const t = e.target as HTMLElement | null;
+      const idleDepoCell = !!t?.hasAttribute('data-depo-input') && !t.hasAttribute('data-depo-edited');
+      if (t && !idleDepoCell && (t.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName))) return;
+      e.preventDefault();
+      editNotice?.action?.onClick();
+    }
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [editNotice]);
+
+  function chooseSort(next: SortKey) {
+    setSort(next);
+    try {
+      window.localStorage.setItem(SORT_STORAGE_KEY, next);
+    } catch {
+      // Not remembered on this device; the choice still applies now.
+    }
+  }
+
   function applyGroupName(groupKey: string, name: string, isOverride: boolean) {
     setInventory(prev => prev.map(i =>
       i.group_key === groupKey
@@ -463,9 +681,12 @@ export default function InventoryDashboard() {
 
   const allGroups = useMemo(() => buildGroups(channelItems), [channelItems]);
 
-  /** Variations per product before any filter, so a filtered family still renders as one. */
-  const familySize = useMemo(
-    () => new Map(allGroups.map(g => [g.key, g.items.length])),
+  /**
+   * Each family as a whole, before any filter: a filtered family still renders
+   * as one, and its "2 out" chip survives out-of-stock SKUs being hidden.
+   */
+  const family = useMemo(
+    () => new Map(allGroups.map(g => [g.key, { size: g.items.length, out: g.outCount, low: g.lowCount }])),
     [allGroups]
   );
 
@@ -486,27 +707,59 @@ export default function InventoryDashboard() {
   }, [allGroups, channelItems]);
 
   const query = searchQuery.trim().toLowerCase();
-  const filtering = query !== '' || statusFilter !== 'all';
+  const searching = query !== '';
+  /** A search or a status tile: matching variations are shown, so families open. */
+  const filtering = searching || statusFilter !== 'all';
+  /**
+   * Out-of-stock SKUs are left out of the All view by default. A search always
+   * looks through them — someone looking up a SKU to restock must never be told
+   * it does not exist — and the Out of stock tile shows nothing else.
+   */
+  const hidingOut = hideOut && statusFilter === 'all' && !searching;
 
-  const groups = useMemo(() => {
+  const { groups, skuCount, outMatches, otherStatusMatches } = useMemo(() => {
+    const matches = (i: InventoryItem) =>
+      !query ||
+      i.group_name.toLowerCase().includes(query) ||
+      i.sku.toLowerCase().includes(query) ||
+      (i.variant_label || '').toLowerCase().includes(query) ||
+      (i.product_name || '').toLowerCase().includes(query);
+
     // Filter SKUs first, then group what is left: a search for "15cm" or the
     // Out of stock filter shows just the matching variations of each family.
     const visible = channelItems.filter(i => {
-      if (statusFilter !== 'all' && statusOf(totalStock(i)) !== statusFilter) return false;
-      if (!query) return true;
-      return (
-        i.group_name.toLowerCase().includes(query) ||
-        i.sku.toLowerCase().includes(query) ||
-        (i.variant_label || '').toLowerCase().includes(query) ||
-        (i.product_name || '').toLowerCase().includes(query)
-      );
+      const s = statusOf(totalStock(i));
+      if (statusFilter !== 'all' && s !== statusFilter) return false;
+      if (hidingOut && s === 'out') return false;
+      return matches(i);
     });
 
     const list = buildGroups(visible);
+    const name = new Map(list.map(g => [g.key, displayName(g.name)]));
+    const byName = (a: ProductGroup, b: ProductGroup) =>
+      (name.get(a.key) || '').localeCompare(name.get(b.key) || '');
     const byStock = (a: InventoryItem, b: InventoryItem) => totalStock(a) - totalStock(b);
     switch (sort) {
+      case 'priority': {
+        const rank = new Map(list.map(g => [g.key, Math.min(...g.items.map(rankOf))]));
+        // Within the low band, the family with the emptiest low SKU leads. Its
+        // out-of-stock SKUs (total 0) belong to the out band and don't count.
+        const lowest = new Map(list.map(g => [
+          g.key,
+          Math.min(...g.items.filter(i => rankOf(i) === RANK.low).map(totalStock)),
+        ]));
+        list.sort((a, b) =>
+          rank.get(a.key)! - rank.get(b.key)! ||
+          (rank.get(a.key) === RANK.low ? lowest.get(a.key)! - lowest.get(b.key)! : 0) ||
+          byName(a, b));
+        for (const g of list) g.items.sort(byPriority);
+        break;
+      }
+      case 'name-asc':
+        list.sort(byName);
+        break;
       case 'name-desc':
-        list.reverse();
+        list.sort((a, b) => byName(b, a));
         break;
       case 'stock-asc':
         list.sort((a, b) => a.total - b.total || a.name.localeCompare(b.name));
@@ -517,10 +770,18 @@ export default function InventoryDashboard() {
         for (const g of list) g.items.sort((a, b) => byStock(b, a));
         break;
     }
-    return list;
-  }, [channelItems, statusFilter, query, sort]);
+    return {
+      groups: list,
+      skuCount: visible.length,
+      outMatches: searching ? visible.filter(i => statusOf(totalStock(i)) === 'out').length : 0,
+      // A tile can hide what a search is looking for; say so in the empty state.
+      otherStatusMatches: searching && statusFilter !== 'all' && visible.length === 0
+        ? channelItems.filter(matches).length
+        : 0,
+    };
+  }, [channelItems, statusFilter, hidingOut, query, searching, sort]);
 
-  const families = groups.filter(g => (familySize.get(g.key) || 0) > 1);
+  const families = groups.filter(g => (family.get(g.key)?.size || 0) > 1);
   const allExpanded = families.length > 0 && families.every(g => expanded.has(g.key));
 
   const lastSync = useMemo(() => {
@@ -569,42 +830,51 @@ export default function InventoryDashboard() {
   ];
 
   const anyAmazonBusy = amazonLoading || fullSyncLoading;
-  const syncChannels: ChannelSync[] = [
+  const anyBusy = anyAmazonBusy || shopifyLoading || ebayLoading || sheetLoading || !!syncAllRun;
+  const queued = (key: ChannelKey) => !!syncAllRun?.pending.includes(key);
+  const failed = (key: ChannelKey, label: string) =>
+    syncErrors[key] ? { tone: 'error' as const, short: 'Failed', detail: `${label} failed: ${syncErrors[key]}` } : null;
+
+  const pills: ChannelPill[] = [
     {
       key: 'amazon',
-      name: 'Amazon FBA',
+      name: 'FBA',
+      fullName: 'Amazon FBA stock',
       connected: true,
       lastSync: lastSync.amazon,
       busy: anyAmazonBusy,
-      staleDays: amazonStaleDays,
-      onSync: runAmazonStockRefresh,
-      syncTitle: 'Refresh Amazon stock levels — takes a couple of seconds',
-      secondary: {
-        label: 'Full refresh',
-        busy: fullSyncLoading,
-        title: 'Full Amazon refresh: listings, variation families and inbound shipments. Reuses a listings report from the last few hours when there is one, so it is usually quick. Shift-click to force Amazon to build a brand-new report, which takes several minutes — keep this tab open.',
-        onClick: e => runAmazonSync({ fresh: e.shiftKey }),
-      },
+      queued: queued('amazon'),
+      issue: failed('amazon', 'The last sync')
+        ?? (amazonStaleDays !== null
+          ? {
+              tone: 'error',
+              short: `${amazonStaleDays} days old`,
+              detail: `No update for ${amazonStaleDays} days, so the nightly sync is failing. Sync all shows why.`,
+            }
+          : null),
+      notes: ['Refreshed automatically every morning. The full refresh (listings, variations, inbound shipments) is in the Sync all menu.'],
     },
     {
       key: 'shopify',
       name: 'Shopify',
+      fullName: 'Shopify stock',
       connected: shopifyConnected,
       installHref: '/api/shopify/install',
       lastSync: lastSync.shopify,
       busy: shopifyLoading,
-      onSync: triggerShopifySync,
-      syncTitle: 'Refresh Shopify stock',
+      queued: queued('shopify'),
+      issue: failed('shopify', 'The last sync'),
     },
     {
       key: 'ebay',
       name: 'eBay',
+      fullName: 'eBay stock',
       connected: ebayConnected,
       installHref: '/api/ebay/install',
       lastSync: lastSync.ebay,
       busy: ebayLoading,
-      onSync: triggerEbaySync,
-      syncTitle: 'Refresh eBay stock',
+      queued: queued('ebay'),
+      issue: failed('ebay', 'The last sync'),
     },
   ];
 
@@ -614,40 +884,90 @@ export default function InventoryDashboard() {
     const pendingAge = sheetStatus.oldestPendingAt
       ? now - new Date(sheetStatus.oldestPendingAt).getTime()
       : 0;
-    const issue: ChannelSync['issue'] = sheetStatus.configError
-      ? { tone: 'error', text: 'Not configured', detail: sheetStatus.configError }
-      : lastRun && !lastRun.ok
-        ? {
-            tone: 'error',
-            text: `Failed ${formatWhen(new Date(lastRun.createdAt), new Date(now))}`,
-            detail: lastRun.error || undefined,
-          }
-        : sheetStatus.pendingCount > 0 && pendingAge > SHEET_PENDING_WARN_MS
-          ? {
-              tone: 'warn',
-              text: `${plural(sheetStatus.pendingCount, 'edit')} waiting`,
-              detail: 'These DEPO changes have not reached the sheet yet. Press Sync to write them now.',
-            }
-          : null;
+    const title = sheetStatus.spreadsheetTitle;
+    const notes: string[] = [];
+    if (title) notes.push(`${title}${sheetStatus.tabName ? ` › ${sheetStatus.tabName}` : ''}`);
+    if (sheetStatus.pendingCount > 0 && pendingAge <= SHEET_PENDING_WARN_MS) {
+      notes.push(`${plural(sheetStatus.pendingCount, 'DEPO edit')} being written now.`);
+    }
+    notes.push('DEPO edits and deliveries reach the sheet within seconds; Sync all rewrites it in full.');
 
-    syncChannels.push({
+    pills.push({
       key: 'sheet',
-      name: 'Google Sheet',
-      subtitle: sheetStatus.spreadsheetTitle,
+      name: 'Sheet',
+      fullName: 'Google Sheet',
       connected: true,
       lastSync: sheetStatus.lastSuccessAt ? new Date(sheetStatus.lastSuccessAt) : null,
       busy: sheetLoading,
-      issue,
-      onSync: triggerSheetSync,
-      syncTitle: 'Write current DEPO, Shopify and FBA figures to the Google Sheet now, and refresh its Sync_Audit tab',
+      queued: queued('sheet'),
+      // Staging and production differ only by spreadsheet, so its title is the tell.
+      badge: title && /staging/i.test(title) ? 'STAGING' : null,
+      issue: sheetStatus.configError
+        ? { tone: 'error', short: 'Not set up', detail: sheetStatus.configError }
+        : failed('sheet', 'The last write')
+          ?? (lastRun && !lastRun.ok
+            ? {
+                tone: 'error',
+                short: 'Failed',
+                detail: `The last write failed ${formatWhen(new Date(lastRun.createdAt), new Date(now))}${lastRun.error ? `: ${lastRun.error}` : '.'}`,
+              }
+            : sheetStatus.pendingCount > 0 && pendingAge > SHEET_PENDING_WARN_MS
+              ? {
+                  tone: 'warn',
+                  short: `${count(sheetStatus.pendingCount)} waiting`,
+                  detail: `${plural(sheetStatus.pendingCount, 'DEPO edit')} have not reached the sheet yet. Choose Sync Google Sheet to write them now.`,
+                }
+              : null),
+      notes,
       link: sheetStatus.spreadsheetUrl
-        ? { label: 'Open', href: sheetStatus.spreadsheetUrl, title: 'Open the spreadsheet in Google Sheets' }
+        ? { href: sheetStatus.spreadsheetUrl, label: 'Open the Google Sheet' }
         : undefined,
     });
   }
 
+  const syncSteps = ['Amazon', shopifyConnected && 'Shopify', ebayConnected && 'eBay', sheetReady && 'the Google Sheet']
+    .filter(Boolean) as string[];
+
+  const menuItems: MenuItem[] = [
+    {
+      kind: 'action', key: 'amazon', label: 'Sync Amazon FBA', hint: 'Stock levels · a few seconds',
+      icon: <IconRefresh size={15} />, busy: anyAmazonBusy, disabled: !!syncAllRun,
+      onSelect: () => void runAmazonStockRefresh(),
+    },
+    {
+      kind: 'action', key: 'amazon-full', label: 'Amazon full refresh',
+      hint: 'Listings, variations and inbound shipments. Shift-click for a brand-new report (minutes).',
+      icon: <IconLayers size={15} />, busy: fullSyncLoading, disabled: anyAmazonBusy || !!syncAllRun,
+      onSelect: e => void runAmazonSync({ fresh: e.shiftKey }),
+    },
+    shopifyConnected
+      ? { kind: 'action', key: 'shopify', label: 'Sync Shopify', icon: <IconRefresh size={15} />, busy: shopifyLoading, disabled: !!syncAllRun, onSelect: () => void triggerShopifySync() }
+      : { kind: 'link', key: 'shopify', label: 'Connect Shopify', icon: <IconExternal size={15} />, href: '/api/shopify/install' },
+    ebayConnected
+      ? { kind: 'action', key: 'ebay', label: 'Sync eBay', icon: <IconRefresh size={15} />, busy: ebayLoading, disabled: !!syncAllRun, onSelect: () => void triggerEbaySync() }
+      : { kind: 'link', key: 'ebay', label: 'Connect eBay', icon: <IconExternal size={15} />, href: '/api/ebay/install' },
+  ];
+  if (sheetStatus && sheetStatus.state !== 'off') {
+    menuItems.push({ kind: 'divider', key: 'sheet-divider' });
+    menuItems.push({
+      kind: 'action', key: 'sheet', label: 'Sync Google Sheet', hint: 'Write DEPO, Shopify and FBA figures now',
+      icon: <IconRefresh size={15} />, busy: sheetLoading, disabled: !!syncAllRun || !sheetReady,
+      onSelect: () => void triggerSheetSync(),
+    });
+    if (sheetStatus.spreadsheetUrl) {
+      menuItems.push({
+        kind: 'link', key: 'sheet-open', label: 'Open Google Sheet', icon: <IconExternal size={15} />,
+        href: sheetStatus.spreadsheetUrl, external: true,
+      });
+    }
+  }
+
   const tiles: Array<{ key: StatusFilter; value: number; label: string; sub: string; text: string; bar: string }> = [
-    { key: 'all', value: stats.skus, label: 'All SKUs', sub: plural(stats.products, 'product'), text: 'text-ink', bar: 'bg-kraft' },
+    {
+      key: 'all', value: stats.skus, label: 'All SKUs',
+      sub: hidingOut && stats.out > 0 ? `${count(stats.out)} out hidden` : plural(stats.products, 'product'),
+      text: 'text-ink', bar: 'bg-kraft',
+    },
     { key: 'in', value: stats.inStock, label: 'In stock', sub: `Over ${LOW_STOCK_THRESHOLD} units`, text: 'text-ok', bar: 'bg-ok' },
     { key: 'low', value: stats.low, label: 'Low stock', sub: `1–${LOW_STOCK_THRESHOLD} units`, text: 'text-low', bar: 'bg-low' },
     { key: 'out', value: stats.out, label: 'Out of stock', sub: 'No units left', text: 'text-out', bar: 'bg-out' },
@@ -659,15 +979,28 @@ export default function InventoryDashboard() {
   }
 
   function sortBy(column: 'name' | 'stock') {
-    if (column === 'name') setSort(sort === 'name-asc' ? 'name-desc' : 'name-asc');
-    else setSort(sort === 'stock-asc' ? 'stock-desc' : 'stock-asc');
+    if (column === 'name') chooseSort(sort === 'name-asc' ? 'name-desc' : 'name-asc');
+    else chooseSort(sort === 'stock-asc' ? 'stock-desc' : 'stock-asc');
   }
 
-  const emptyMessage = fetching
+  const statusLabel = tiles.find(t => t.key === statusFilter)?.label.toLowerCase();
+  const empty: { message: string; actions: Array<{ label: string; onClick: () => void }> } | null = fetching
     ? null
     : allGroups.length === 0
-      ? 'No products yet. Run a full Amazon refresh or a Shopify sync to import the catalogue.'
-      : 'Nothing matches these filters.';
+      ? { message: 'No products yet. Run a full Amazon refresh or a Shopify sync to import the catalogue.', actions: [] }
+      : otherStatusMatches > 0
+        ? {
+            message: `No ${statusLabel} matches for “${searchQuery.trim()}”, but ${
+              otherStatusMatches === 1 ? '1 SKU in another status matches' : `${count(otherStatusMatches)} SKUs in other statuses match`
+            }.`,
+            actions: [{ label: 'Search all statuses', onClick: () => setStatusFilter('all') }],
+          }
+        : hidingOut && stats.out > 0 && !filtering
+          ? {
+              message: `All ${plural(stats.out, 'SKU')} here are out of stock.`,
+              actions: [{ label: 'Show out of stock', onClick: () => setHideOut(false) }],
+            }
+          : { message: 'Nothing matches these filters.', actions: filtering ? [{ label: 'Clear filters', onClick: clearFilters }] : [] };
 
   const thBase = 'sticky top-[var(--filters-h,0px)] z-10 border-b border-line bg-raised px-3 py-2.5 align-bottom font-normal';
 
@@ -689,18 +1022,18 @@ export default function InventoryDashboard() {
       <main className="mx-auto max-w-[1320px] px-4 pb-24 pt-5 sm:px-6">
         <h1 className="sr-only">Inventory</h1>
 
-        <div className="flex flex-col gap-3 lg:flex-row lg:items-stretch">
-          <div className="min-w-0 flex-1">
-            <SyncRail channels={syncChannels} now={now} />
-          </div>
-          <button
-            onClick={() => setShowReceive(true)}
-            className="inline-flex h-11 items-center justify-center gap-2 rounded-lg bg-kraft px-5 text-sm font-semibold text-kraft-ink transition-colors hover:bg-kraft-strong sm:self-end lg:h-auto lg:self-stretch"
-          >
-            <IconPallet size={18} />
-            Receive delivery
-          </button>
-        </div>
+        <OpsBar
+          channels={pills}
+          now={now}
+          menuItems={menuItems}
+          onReceive={() => setShowReceive(true)}
+          syncAll={{
+            onClick: () => void syncAll(),
+            disabled: anyBusy,
+            running: syncAllRun,
+            title: `Sync ${syncSteps.join(', then ')}${sheetReady ? ' once, after the channels' : ''}`,
+          }}
+        />
 
         {amazonStaleDays !== null && (
           <div className="mt-3"><StaleWarning days={amazonStaleDays} /></div>
@@ -779,11 +1112,33 @@ export default function InventoryDashboard() {
               ))}
             </div>
 
+            <button
+              aria-pressed={hideOut}
+              aria-disabled={statusFilter !== 'all' || undefined}
+              onClick={() => { if (statusFilter === 'all') setHideOut(h => !h); }}
+              title={
+                statusFilter !== 'all'
+                  ? 'Applies to the All SKUs view'
+                  : searching && hideOut
+                    ? 'Out-of-stock matches are shown while searching'
+                    : hideOut ? 'Show out-of-stock SKUs too' : 'Hide SKUs with no FBA or DEPO stock'
+              }
+              className={`inline-flex h-9 items-center gap-1.5 rounded-md border px-2.5 text-[13px] font-semibold transition-colors aria-disabled:cursor-not-allowed aria-disabled:opacity-50 ${
+                hideOut
+                  ? 'border-[color-mix(in_oklab,var(--kraft)_55%,var(--line))] bg-raised text-ink'
+                  : 'border-line bg-surface text-ink-2 hover:text-ink'
+              }`}
+            >
+              <IconEyeOff size={15} className={hideOut ? 'text-kraft' : ''} />
+              Hide out of stock
+              <span className="font-medium text-ink-3">{count(stats.out)}</span>
+            </button>
+
             <label className="relative flex h-9 items-center rounded-md border border-line bg-surface pl-2.5 text-[13px] text-ink-2 focus-within:border-kraft focus-within:shadow-[0_0_0_1px_var(--kraft)]">
-              <span className="mr-1.5 hidden sm:inline">Sort</span>
+              <span className="mr-1.5 hidden xl:inline">Sort</span>
               <select
                 value={sort}
-                onChange={e => setSort(e.target.value as SortKey)}
+                onChange={e => chooseSort(e.target.value as SortKey)}
                 className="h-full appearance-none bg-transparent pr-7 font-semibold text-ink outline-none"
                 aria-label="Sort products"
               >
@@ -811,12 +1166,18 @@ export default function InventoryDashboard() {
           <ConnectCallout name="Shopify" href="/api/shopify/install" text="Connect your store to sync stock and group variants automatically." />
         )}
 
-        <div className="mb-2 hidden items-center justify-between gap-4 text-[13px] text-ink-2 md:flex">
+        <div className="mb-2 flex items-center justify-between gap-4 text-[13px] text-ink-2">
           <p aria-live="polite">
             {fetching ? 'Loading inventory…' : (
               <>
-                Showing {plural(groups.length, 'product')}
-                {filtering && <> of {count(allGroups.length)}</>}
+                Showing {plural(groups.length, 'product')} · {plural(skuCount, 'SKU')}
+                {hidingOut && stats.out > 0 && (
+                  <>
+                    {' · '}{count(stats.out)} out of stock hidden{' '}
+                    <button onClick={() => setHideOut(false)} className="font-semibold text-kraft hover:underline">Show</button>
+                  </>
+                )}
+                {outMatches > 0 && <> · includes {count(outMatches)} out of stock</>}
                 {filtering && (
                   <button onClick={clearFilters} className="ml-3 font-semibold text-kraft hover:underline">
                     Clear filters
@@ -825,11 +1186,10 @@ export default function InventoryDashboard() {
               </>
             )}
           </p>
-          <p className="flex items-center gap-1.5 text-ink-3">
+          <p className="hidden items-center gap-1.5 text-ink-3 lg:flex">
             <IconPencil size={13} className="text-kraft" />
-            DEPO: type a count or use <kbd className="rounded border border-line px-1 text-[11px]">↑</kbd>
-            <kbd className="rounded border border-line px-1 text-[11px]">↓</kbd>
-            (Shift for 10). <kbd className="rounded border border-line px-1 text-[11px]">Enter</kbd> saves and moves down.
+            DEPO: type <Kbd>120</Kbd>, <Kbd>+50</Kbd> or <Kbd>−12</Kbd> · <Kbd>↑</Kbd><Kbd>↓</Kbd> (Shift ×10) ·
+            <Kbd>Enter</Kbd> saves and moves down · <Kbd>⌘Z</Kbd> undoes
           </p>
         </div>
 
@@ -842,7 +1202,7 @@ export default function InventoryDashboard() {
                   <SortHeader label="Product" caption="Name and SKU" active={sort.startsWith('name')} dir={sort === 'name-desc' ? 'desc' : 'asc'} onClick={() => sortBy('name')} />
                 </th>
                 <th className={`${thBase} w-[100px] text-right`}><ColHead label="FBA" caption="from Amazon" /></th>
-                <th className={`${thBase} depo-band w-[188px] !border-b-2 !border-b-kraft pr-4 text-right`}>
+                <th className={`${thBase} depo-band w-[200px] !border-b-2 !border-b-kraft pr-4 text-right`}>
                   <span className="flex items-center justify-end gap-1.5 text-[13px] font-semibold text-kraft">
                     <IconPencil size={13} /> DEPO
                   </span>
@@ -853,7 +1213,9 @@ export default function InventoryDashboard() {
                 <th className={`${thBase} w-[104px] text-right`}>
                   <SortHeader label="Total" caption="FBA + DEPO" align="right" active={sort.startsWith('stock')} dir={sort === 'stock-desc' ? 'desc' : 'asc'} onClick={() => sortBy('stock')} />
                 </th>
-                <th className={`${thBase} w-[112px] pr-4`}><ColHead label="Status" caption="per SKU" /></th>
+                <th className={`${thBase} w-[112px] pr-4`}>
+                  <SortHeader label="Status" caption="low first" active={sort === 'priority'} dir="asc" onClick={() => chooseSort('priority')} />
+                </th>
               </tr>
             </thead>
             <tbody>
@@ -861,23 +1223,23 @@ export default function InventoryDashboard() {
                 <GroupRows
                   key={group.key}
                   group={group}
-                  family={(familySize.get(group.key) || 1) > 1}
-                  familySize={familySize.get(group.key) || group.items.length}
+                  fam={family.get(group.key) ?? { size: group.items.length, out: group.outCount, low: group.lowCount }}
                   open={filtering || expanded.has(group.key)}
                   showShopify={showShopify}
                   showEbay={showEbay}
                   onToggle={toggle}
                   onStock={applyStock}
+                  onSaved={onDepoSaved}
                   onRenamed={applyGroupName}
                 />
               ))}
               {groups.length === 0 && (
                 <tr>
                   <td colSpan={colSpan} className="px-4 py-16 text-center">
-                    {fetching ? (
+                    {fetching || !empty ? (
                       <span className="inline-flex items-center gap-2 text-sm text-ink-2"><Spinner /> Loading inventory…</span>
                     ) : (
-                      <EmptyState message={emptyMessage!} onClear={filtering ? clearFilters : undefined} />
+                      <EmptyState {...empty} />
                     )}
                   </td>
                 </tr>
@@ -898,25 +1260,31 @@ export default function InventoryDashboard() {
             <MobileCard
               key={group.key}
               group={group}
-              family={(familySize.get(group.key) || 1) > 1}
+              fam={family.get(group.key) ?? { size: group.items.length, out: group.outCount, low: group.lowCount }}
               open={filtering || expanded.has(group.key)}
               showShopify={showShopify}
               showEbay={showEbay}
               onToggle={toggle}
               onStock={applyStock}
+              onSaved={onDepoSaved}
             />
           ))}
           {groups.length === 0 && (
             <div className="py-14 text-center">
-              {fetching
+              {fetching || !empty
                 ? <span className="inline-flex items-center gap-2 text-sm text-ink-2"><Spinner /> Loading inventory…</span>
-                : <EmptyState message={emptyMessage!} onClear={filtering ? clearFilters : undefined} />}
+                : <EmptyState {...empty} />}
             </div>
           )}
         </div>
       </main>
 
-      <Toast notice={notice} onDismiss={() => setNotice(null)} />
+      <Toast
+        slots={[
+          { key: 'sync', notice, onDismiss: () => setNotice(null) },
+          { key: 'edit', notice: editNotice, onDismiss: dismissEdit },
+        ]}
+      />
 
       <SettingsDialog
         open={showSettings}
@@ -976,20 +1344,25 @@ function SortHeader({ label, caption, active, dir, onClick, align = 'left' }: {
   );
 }
 
-function EmptyState({ message, onClear }: { message: string; onClear?: () => void }) {
+function EmptyState({ message, actions }: { message: string; actions: Array<{ label: string; onClick: () => void }> }) {
   return (
     <div className="space-y-3">
       <p className="text-sm text-ink-2">{message}</p>
-      {onClear && (
+      {actions.map(a => (
         <button
-          onClick={onClear}
+          key={a.label}
+          onClick={a.onClick}
           className="rounded-md border border-line bg-raised px-3 py-1.5 text-sm font-semibold text-ink hover:border-kraft"
         >
-          Clear filters
+          {a.label}
         </button>
-      )}
+      ))}
     </div>
   );
+}
+
+function Kbd({ children }: { children: React.ReactNode }) {
+  return <kbd className="rounded border border-line px-1 font-sans text-[11px] text-ink-2">{children}</kbd>;
 }
 
 function ConnectCallout({ name, href, text }: { name: string; href: string; text: string }) {
@@ -1032,17 +1405,18 @@ function EbayQty({ value, listings }: { value: number; listings: number }) {
 function DepoSum({ value }: { value: number }) {
   return (
     <span className="inline-flex items-center justify-end gap-1.5" title="Sum of the variations’ DEPO stock — edit each variation">
-      <span className={`w-[106px] text-center text-sm font-semibold ${value === 0 ? 'text-ink-3' : 'text-ink'}`}>
+      <span className={`w-[106px] text-center text-sm font-semibold ${value === 0 ? ZERO : 'text-ink'}`}>
         <Flash value={value} />
       </span>
-      <span className="w-[52px]" />
+      <span className="w-[64px]" />
     </span>
   );
 }
 
 function TotalCell({ total, strong }: { total: number; strong?: boolean }) {
+  // Zero is muted rather than red: the row's Out pill already says it.
   const s = statusOf(total);
-  const color = s === 'out' ? 'text-out' : s === 'low' ? 'text-low' : 'text-ink';
+  const color = s === 'out' ? ZERO : s === 'low' ? 'text-low' : 'text-ink';
   return (
     <span className={`text-sm ${strong ? 'font-bold' : 'font-semibold'} ${color}`}>
       <Flash value={total} />
@@ -1050,21 +1424,25 @@ function TotalCell({ total, strong }: { total: number; strong?: boolean }) {
   );
 }
 
-function GroupRows({ group, family, familySize, open, showShopify, showEbay, onToggle, onStock, onRenamed }: {
+/** A product family as a whole, before filters: size and how many SKUs are out or low. */
+type FamilyStats = { size: number; out: number; low: number };
+
+function GroupRows({ group, fam, open, showShopify, showEbay, onToggle, onStock, onSaved, onRenamed }: {
   group: ProductGroup;
-  /** More than one variation exists, even if a filter currently shows fewer. */
-  family: boolean;
-  familySize: number;
+  fam: FamilyStats;
   open: boolean;
   showShopify: boolean;
   showEbay: boolean;
   onToggle: (key: string) => void;
   onStock: (sku: string, next: number) => void;
+  onSaved: (save: DepoSave) => void;
   onRenamed: (key: string, name: string, isOverride: boolean) => void;
 }) {
   const only = group.items[0];
   const td = 'border-b border-line-soft px-3';
-  const partial = group.items.length < familySize;
+  // More than one variation exists, even if a filter currently shows fewer.
+  const family = fam.size > 1;
+  const partial = group.items.length < fam.size;
 
   return (
     <>
@@ -1088,15 +1466,16 @@ function GroupRows({ group, family, familySize, open, showShopify, showEbay, onT
               <GroupNameEditor
                 groupKey={group.key}
                 name={group.name}
+                display={displayName(group.name)}
                 isOverride={group.nameIsOverride}
                 onSaved={onRenamed}
               />
               <p className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-ink-2">
                 {family ? (
                   <>
-                    <span>{partial ? `${group.items.length} of ${familySize} variations` : `${familySize} variations`}</span>
-                    {group.outCount > 0 && <Chip tone="out">{group.outCount} out</Chip>}
-                    {group.lowCount > 0 && <Chip tone="low">{group.lowCount} low</Chip>}
+                    <span>{partial ? `${group.items.length} of ${fam.size} variations` : `${fam.size} variations`}</span>
+                    {fam.out > 0 && <Chip tone="out">{fam.out} out</Chip>}
+                    {fam.low > 0 && <Chip tone="low">{fam.low} low</Chip>}
                   </>
                 ) : (
                   <>
@@ -1113,7 +1492,7 @@ function GroupRows({ group, family, familySize, open, showShopify, showEbay, onT
         <td className={`${td} depo-band pr-4 text-right`}>
           {family
             ? <DepoSum value={group.shop} />
-            : <StockAdjuster sku={only.sku} label={group.name} value={only.shop_stock || 0} onChange={onStock} />}
+            : <StockAdjuster sku={only.sku} label={displayName(group.name)} value={only.shop_stock || 0} onChange={onStock} onSaved={onSaved} />}
         </td>
         {showShopify && <td className={`${td} text-right`}><Num value={group.shopify} /></td>}
         {showEbay && (
@@ -1146,9 +1525,10 @@ function GroupRows({ group, family, familySize, open, showShopify, showEbay, onT
             <td className={`${td} depo-band pr-4 text-right`}>
               <StockAdjuster
                 sku={item.sku}
-                label={`${group.name} ${item.variant_label || ''}`.trim()}
+                label={`${displayName(group.name)} ${item.variant_label || ''}`.trim()}
                 value={item.shop_stock || 0}
                 onChange={onStock}
+                onSaved={onSaved}
               />
             </td>
             {showShopify && <td className={`${td} text-right`}><Num value={item.shopify_quantity || 0} /></td>}
@@ -1213,7 +1593,7 @@ function MetricStrip({ fba, shop, shopify, ebay, showShopify, showEbay }: {
       {cells.map(cell => (
         <div key={cell.label} className={`min-w-0 px-1 py-2 text-center ${cell.depo ? 'depo-band' : ''}`}>
           <p className={`truncate text-[11px] font-semibold ${cell.depo ? 'text-kraft' : 'text-ink-3'}`}>{cell.label}</p>
-          <p className={`truncate text-sm font-semibold ${cell.value === 0 ? 'text-ink-3' : cell.depo ? 'text-ink' : 'text-ink-2'}`}>
+          <p className={`truncate text-sm font-semibold ${cell.value === 0 ? ZERO : 'text-ink'}`}>
             {count(cell.value)}
           </p>
         </div>
@@ -1222,16 +1602,19 @@ function MetricStrip({ fba, shop, shopify, ebay, showShopify, showEbay }: {
   );
 }
 
-function MobileCard({ group, family, open, showShopify, showEbay, onToggle, onStock }: {
+function MobileCard({ group, fam, open, showShopify, showEbay, onToggle, onStock, onSaved }: {
   group: ProductGroup;
-  family: boolean;
+  fam: FamilyStats;
   open: boolean;
   showShopify: boolean;
   showEbay: boolean;
   onToggle: (key: string) => void;
   onStock: (sku: string, next: number) => void;
+  onSaved: (save: DepoSave) => void;
 }) {
   const only = group.items[0];
+  const family = fam.size > 1;
+  const name = displayName(group.name);
   return (
     <div className="overflow-hidden rounded-lg border border-line bg-surface">
       <button
@@ -1242,11 +1625,13 @@ function MobileCard({ group, family, open, showShopify, showEbay, onToggle, onSt
         <div className="flex min-w-0 flex-1 gap-2">
           {family && <IconChevron size={15} className={`mt-0.5 shrink-0 text-ink-2 transition-transform ${open ? 'rotate-90' : ''}`} />}
           <div className="min-w-0">
-            <p className="truncate text-sm font-semibold text-ink">{group.name}</p>
+            <p className="truncate text-sm font-semibold text-ink" title={name !== group.name ? group.name : undefined}>{name}</p>
             <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-ink-2">
-              {family ? <span>{group.items.length} variations</span> : <span className="code">{only.sku}</span>}
-              {group.outCount > 0 && family && <Chip tone="out">{group.outCount} out</Chip>}
-              {group.lowCount > 0 && family && <Chip tone="low">{group.lowCount} low</Chip>}
+              {family
+                ? <span>{group.items.length < fam.size ? `${group.items.length} of ${fam.size}` : fam.size} variations</span>
+                : <span className="code">{only.sku}</span>}
+              {fam.out > 0 && family && <Chip tone="out">{fam.out} out</Chip>}
+              {fam.low > 0 && family && <Chip tone="low">{fam.low} low</Chip>}
             </p>
           </div>
         </div>
@@ -1268,7 +1653,7 @@ function MobileCard({ group, family, open, showShopify, showEbay, onToggle, onSt
       {!family ? (
         <div className="depo-band border-t border-line-soft px-3.5 py-3">
           <p className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-kraft"><IconPencil size={12} /> DEPO stock</p>
-          <StockAdjuster block sku={only.sku} label={group.name} value={only.shop_stock || 0} onChange={onStock} />
+          <StockAdjuster block sku={only.sku} label={name} value={only.shop_stock || 0} onChange={onStock} onSaved={onSaved} />
         </div>
       ) : open && (
         <div className="divide-y divide-line-soft border-t border-line-soft bg-sunken/50">
@@ -1287,17 +1672,18 @@ function MobileCard({ group, family, open, showShopify, showEbay, onToggle, onSt
                   </div>
                 </div>
                 <p className="mt-2 flex gap-3 text-xs text-ink-2">
-                  <span>FBA <span className="font-semibold text-ink">{count(item.fba_quantity || 0)}</span></span>
-                  {showShopify && <span>Shopify <span className="font-semibold text-ink">{count(item.shopify_quantity || 0)}</span></span>}
-                  {showEbay && <span>eBay <span className="font-semibold text-ink">{count(item.ebay_quantity || 0)}</span></span>}
+                  <span>FBA <MobileFig value={item.fba_quantity || 0} /></span>
+                  {showShopify && <span>Shopify <MobileFig value={item.shopify_quantity || 0} /></span>}
+                  {showEbay && <span>eBay <MobileFig value={item.ebay_quantity || 0} /></span>}
                 </p>
                 <div className="mt-2.5">
                   <StockAdjuster
                     block
                     sku={item.sku}
-                    label={`${group.name} ${item.variant_label || ''}`.trim()}
+                    label={`${name} ${item.variant_label || ''}`.trim()}
                     value={item.shop_stock || 0}
                     onChange={onStock}
+                    onSaved={onSaved}
                   />
                 </div>
               </div>
@@ -1307,4 +1693,8 @@ function MobileCard({ group, family, open, showShopify, showEbay, onToggle, onSt
       )}
     </div>
   );
+}
+
+function MobileFig({ value }: { value: number }) {
+  return <span className={`font-semibold ${value === 0 ? ZERO : 'text-ink'}`}>{count(value)}</span>;
 }

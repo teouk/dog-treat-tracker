@@ -1,34 +1,44 @@
 'use client';
 import { useEffect, useRef, useState } from 'react';
 import { IconCheck, IconMinus, IconPlus, Spinner } from '@/components/Icons';
+import { DEPO_MAX, formatDelta, parseDepoEntry, sanitizeDepoInput } from '@/lib/depo-entry';
+import { count } from '@/lib/format';
+
+export type DepoSave = { sku: string; before: number; after: number };
 
 type Props = {
   sku: string;
   value: number;
   onChange: (sku: string, next: number) => void;
+  /** After every stored change, with the figure it replaced — drives Undo. */
+  onSaved?: (save: DepoSave) => void;
   /** Full-width control with large touch targets, for the mobile card layout. */
   block?: boolean;
   /** Read out with the input, e.g. "Bully sticks 15 cm". */
   label?: string;
 };
 
-const MAX = 1_000_000;
+const clamp = (n: number) => Math.min(DEPO_MAX, Math.max(0, n));
 
 /**
  * The DEPO stock editor: the one figure in the table a person changes.
  *
- * Type the count on the shelf, or nudge it with − / + (Arrow keys do the
- * same; Shift steps by ten). Nothing is written until Enter or the save
- * button, and Enter then moves to the next DEPO cell so a stock count runs
- * down the column like a spreadsheet. Escape, or leaving the cell, puts the
- * stored figure back: a half-typed number left behind by a stray click must
- * never be written as stock.
+ * Type the count on the shelf ("120"), or what changed ("+50" for a delivery
+ * put away, "-12" for stock pulled), or nudge it with − / + (Arrow keys do the
+ * same; Shift steps by ten). The slot beside the input always shows what was
+ * not typed — the change for a count, the resulting count for a change — so
+ * the arithmetic is checked before it is saved.
  *
- * The write is an absolute set — "the shelf has 50" is a statement about the
- * shelf, not about someone else's edit — so two people counting the same SKU
- * at once is last-writer-wins.
+ * Nothing is written until Enter or the save button, and Enter then moves to
+ * the next DEPO cell so a stock count runs down the column like a
+ * spreadsheet. Escape, or leaving the cell, puts the stored figure back: a
+ * half-typed number left behind by a stray click must never be written.
+ *
+ * A count is an absolute set — "the shelf has 50" is a statement about the
+ * shelf — so two people counting the same SKU at once is last-writer-wins. A
+ * change is applied by the database to whatever it holds at that moment.
  */
-export default function StockAdjuster({ sku, value, onChange, block = false, label }: Props) {
+export default function StockAdjuster({ sku, value, onChange, onSaved, block = false, label }: Props) {
   const [draft, setDraft] = useState(String(value));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -41,31 +51,38 @@ export default function StockAdjuster({ sku, value, onChange, block = false, lab
   const dirtyRef = useRef(false);
   const savedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Follow the server value unless the user is mid-edit, so a sync or another
-  // row's update does not overwrite what is being typed.
+  // Follow the server value unless the user is mid-edit, so a sync, an Undo
+  // or another row's update does not overwrite what is being typed.
   useEffect(() => {
     if (!dirtyRef.current) setDraft(String(value));
   }, [value]);
 
   useEffect(() => () => { if (savedTimer.current) clearTimeout(savedTimer.current); }, []);
 
-  const trimmed = draft.trim();
-  const parsed = /^\d+$/.test(trimmed) ? parseInt(trimmed, 10) : NaN;
-  const valid = Number.isFinite(parsed) && parsed >= 0 && parsed <= MAX;
-  const dirty = trimmed !== '' && String(value) !== trimmed;
-  const delta = valid ? parsed - value : 0;
-  const canSubmit = valid && dirty && !busy;
+  const entry = parseDepoEntry(draft, value);
+  const valid = entry.kind === 'absolute' || entry.kind === 'relative';
+  const target = valid ? entry.target : value;
+  const relative = entry.kind === 'relative';
+  const edited = draft.trim() !== '' && draft.trim() !== String(value);
+  const changes = valid && target !== value;
+  const canSubmit = changes && !busy;
+  const delta = target - value;
 
   function setDraftValue(next: string) {
-    dirtyRef.current = true;
+    dirtyRef.current = next.trim() !== String(value);
     setDraft(next);
     setError('');
     setSaved(false);
   }
 
   function step(by: number) {
-    const base = valid ? parsed : value;
-    setDraftValue(String(Math.min(MAX, Math.max(0, base + by))));
+    if (entry.kind === 'relative') {
+      // Keep the entry a change: "+50" then ↑ is "+51", not "974".
+      const nextDelta = clamp(value + entry.delta + by) - value;
+      setDraftValue(nextDelta === 0 ? String(value) : formatDelta(nextDelta));
+      return;
+    }
+    setDraftValue(String(clamp((valid ? target : value) + by)));
   }
 
   function revert() {
@@ -96,15 +113,18 @@ export default function StockAdjuster({ sku, value, onChange, block = false, lab
       const res = await fetch(`/api/inventory/${encodeURIComponent(sku)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        // Absolute set — the API applies this value verbatim.
-        body: JSON.stringify({ shop_stock: parsed }),
+        // A change is applied in SQL to the stored figure; a count is set verbatim.
+        body: JSON.stringify(entry.kind === 'relative' ? { adjust: entry.delta } : { shop_stock: target }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'Update failed');
+      const after = Number(data.shop_stock);
+      const applied = Number(data.applied) || 0;
       dirtyRef.current = false;
-      onChange(sku, data.shop_stock);
-      setDraft(String(data.shop_stock));
+      onChange(sku, after);
+      setDraft(String(after));
       flashSaved();
+      if (applied !== 0) onSaved?.({ sku, before: after - applied, after });
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Update failed');
     } finally {
@@ -123,16 +143,25 @@ export default function StockAdjuster({ sku, value, onChange, block = false, lab
   }
 
   function onKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
+    if (busyRef.current) {
+      // Hold the cell still until the save lands; Tab and ⌘Z still pass.
+      if (['ArrowUp', 'ArrowDown', 'Enter', 'Escape'].includes(e.key)) e.preventDefault();
+      return;
+    }
     if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
       e.preventDefault();
       step((e.key === 'ArrowUp' ? 1 : -1) * (e.shiftKey ? 10 : 1));
     } else if (e.key === 'Enter') {
       e.preventDefault();
-      const willSave = canSubmit;
-      if (willSave) void commit();
-      // Only advance when there was nothing to save or the save is valid;
-      // an invalid entry keeps focus so it can be corrected.
-      if (willSave || !dirty) moveFocus(e.shiftKey ? -1 : 1);
+      if (canSubmit) {
+        void commit();
+        moveFocus(e.shiftKey ? -1 : 1);
+      } else if (!edited || valid) {
+        // Nothing to save ("+0", "-5" on an empty shelf): tidy up and move on.
+        // An entry that cannot be read keeps focus so it can be corrected.
+        if (edited) revert();
+        moveFocus(e.shiftKey ? -1 : 1);
+      }
     } else if (e.key === 'Escape') {
       e.preventDefault();
       revert();
@@ -142,7 +171,7 @@ export default function StockAdjuster({ sku, value, onChange, block = false, lab
 
   const tone = error
     ? 'border-out'
-    : dirty
+    : edited
       ? valid ? 'border-kraft' : 'border-out'
       : 'border-[color-mix(in_oklab,var(--kraft)_38%,var(--line))] hover:border-kraft';
 
@@ -151,6 +180,11 @@ export default function StockAdjuster({ sku, value, onChange, block = false, lab
     (block ? 'h-11 w-12' : 'h-[30px] w-7');
 
   const describedBy = `depo-${sku}-state`;
+  const name = label || sku;
+  const description = error
+    || (saved ? 'Saved'
+      : changes ? (relative ? `Will set to ${target}, was ${value}` : `Unsaved, was ${value}`)
+        : edited && valid ? 'No change' : '');
 
   return (
     <div className={block ? 'w-full' : 'inline-flex flex-col items-end'}>
@@ -169,28 +203,32 @@ export default function StockAdjuster({ sku, value, onChange, block = false, lab
             tabIndex={-1}
             onMouseDown={e => e.preventDefault()}
             onClick={() => { step(-1); inputRef.current?.focus(); }}
-            disabled={busy || (valid ? parsed : value) <= 0}
+            disabled={busy || target <= 0}
             className={stepBtn}
-            aria-label={`Decrease DEPO stock for ${label || sku}`}
+            aria-label={`Decrease DEPO stock for ${name}`}
           >
             <IconMinus size={block ? 18 : 14} />
           </button>
           <input
             ref={inputRef}
             data-depo-input=""
+            // Read by the page's ⌘Z handler: an untouched cell has no typing to undo.
+            data-depo-edited={edited ? 'true' : undefined}
             type="text"
             inputMode="numeric"
-            pattern="[0-9]*"
             autoComplete="off"
-            disabled={busy}
+            // Read-only rather than disabled while saving, so focus stays put
+            // when there is no next cell to move to.
+            readOnly={busy}
+            aria-busy={busy || undefined}
             value={draft}
-            aria-label={`DEPO stock for ${label || sku}`}
+            aria-label={`DEPO stock for ${name}`}
             aria-describedby={describedBy}
-            aria-invalid={dirty && !valid ? true : undefined}
+            aria-invalid={edited && !valid ? true : undefined}
             onFocus={e => e.currentTarget.select()}
-            onChange={e => setDraftValue(e.target.value.replace(/[^\d]/g, ''))}
+            onChange={e => setDraftValue(sanitizeDepoInput(e.target.value))}
             onKeyDown={onKeyDown}
-            className={`min-w-0 bg-transparent text-center font-semibold text-ink outline-none disabled:opacity-60 ${
+            className={`min-w-0 bg-transparent text-center font-semibold text-ink outline-none read-only:opacity-60 ${
               block ? 'h-11 flex-1 text-lg' : 'h-[30px] w-12 text-sm'
             }`}
           />
@@ -201,32 +239,42 @@ export default function StockAdjuster({ sku, value, onChange, block = false, lab
             onClick={() => { step(1); inputRef.current?.focus(); }}
             disabled={busy}
             className={stepBtn}
-            aria-label={`Increase DEPO stock for ${label || sku}`}
+            aria-label={`Increase DEPO stock for ${name}`}
           >
             <IconPlus size={block ? 18 : 14} />
           </button>
         </div>
 
         {/*
-          Fixed-width status slot so the column never shifts: save button
-          while editing, spinner while saving, a tick once stored.
+          Fixed-width status slot so the column never shifts. While editing it
+          is the save button and shows what was not typed: "+50" previews the
+          resulting count, "120" previews the change. Then a spinner, then a tick.
         */}
-        <div className={`flex shrink-0 items-center ${block ? 'w-[92px]' : 'w-[52px]'}`}>
+        <div className={`flex shrink-0 items-center ${block ? 'w-[92px]' : 'w-[64px]'}`}>
           {busy ? (
             <span className="flex w-full items-center justify-center text-kraft"><Spinner /></span>
-          ) : dirty && valid ? (
+          ) : changes ? (
             <button
               type="button"
               onMouseDown={e => e.preventDefault()}
               onClick={commit}
-              className={`flex w-full items-center justify-center gap-1 rounded-md bg-kraft font-semibold text-kraft-ink transition-colors hover:bg-kraft-strong ${
+              className={`flex w-full items-center justify-center gap-1 whitespace-nowrap rounded-md bg-kraft px-1 font-semibold text-kraft-ink transition-colors hover:bg-kraft-strong ${
                 block ? 'h-11 text-sm' : 'h-[30px] text-xs'
               }`}
-              aria-label={`Save DEPO stock ${parsed} for ${label || sku}, was ${value}`}
-              title="Save (Enter)"
+              aria-label={`Save DEPO stock ${target} for ${name}, was ${value}`}
+              title={relative ? `Save: ${count(value)} ${delta > 0 ? '+' : '−'} ${count(Math.abs(delta))} = ${count(target)} (Enter)` : 'Save (Enter)'}
             >
-              <IconCheck size={block ? 16 : 13} />
-              {delta > 0 ? `+${delta}` : delta}
+              {relative ? (
+                <>
+                  <span aria-hidden className="opacity-70">→</span>
+                  {count(target)}
+                </>
+              ) : (
+                <>
+                  <IconCheck size={block ? 16 : 13} />
+                  {delta > 0 ? `+${count(delta)}` : `−${count(Math.abs(delta))}`}
+                </>
+              )}
             </button>
           ) : saved ? (
             <span className="flex w-full items-center justify-center gap-1 text-xs font-semibold text-ok">
@@ -237,7 +285,7 @@ export default function StockAdjuster({ sku, value, onChange, block = false, lab
       </div>
 
       <p id={describedBy} role={error ? 'alert' : undefined} className={error ? 'mt-1 text-xs font-medium text-out' : 'sr-only'}>
-        {error || (saved ? 'Saved' : dirty ? `Unsaved, was ${value}` : '')}
+        {description}
       </p>
     </div>
   );

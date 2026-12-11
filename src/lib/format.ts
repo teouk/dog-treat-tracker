@@ -24,6 +24,28 @@ export function formatWhen(d: Date, now: Date = new Date()) {
   return `${d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })} ${formatTime(d)}`;
 }
 
+/**
+ * The shortest exact form, for status pills: "15:20" today, then "Yesterday",
+ * "9 Dec", "9 Dec 2025". The full time goes in the pill's tooltip.
+ */
+export function formatShort(d: Date, now: Date = new Date()) {
+  const days = Math.round((startOfDay(now) - startOfDay(d)) / DAY);
+  if (days === 0) return formatTime(d);
+  if (days === 1) return 'Yesterday';
+  return d.toLocaleDateString('en-GB', {
+    day: 'numeric', month: 'short',
+    ...(d.getFullYear() !== now.getFullYear() ? { year: 'numeric' } : {}),
+  });
+}
+
+/** "Thu 11 Dec 2026, 15:20:34", for tooltips that need the exact moment. */
+export function formatExact(d: Date) {
+  return d.toLocaleString('en-GB', {
+    weekday: 'short', day: 'numeric', month: 'short', year: 'numeric',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
+  });
+}
+
 /** Day heading for the history log: "Today", "Yesterday", "Monday 24 November". */
 export function formatDayHeading(d: Date, now: Date = new Date()) {
   const days = Math.round((startOfDay(now) - startOfDay(d)) / DAY);

@@ -5,6 +5,8 @@ import { IconPencil } from '@/components/Icons';
 type Props = {
   groupKey: string;
   name: string;
+  /** Shorter form shown in the table (see lib/product-name); `name` is what gets edited. */
+  display?: string;
   isOverride: boolean;
   onSaved: (groupKey: string, name: string, isOverride: boolean) => void;
 };
@@ -14,7 +16,7 @@ type Props = {
  * strings, so the derived header is a best guess — this lets it be corrected
  * once and stored, without touching the underlying listing.
  */
-export default function GroupNameEditor({ groupKey, name, isOverride, onSaved }: Props) {
+export default function GroupNameEditor({ groupKey, name, display, isOverride, onSaved }: Props) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(name);
   const [busy, setBusy] = useState(false);
@@ -73,7 +75,9 @@ export default function GroupNameEditor({ groupKey, name, isOverride, onSaved }:
 
   return (
     <span className="group/name inline-flex min-w-0 items-center gap-1.5">
-      <span className="truncate font-semibold text-ink">{name}</span>
+      <span className="truncate font-semibold text-ink" title={display && display !== name ? name : undefined}>
+        {display || name}
+      </span>
       <button
         onClick={e => { e.stopPropagation(); setDraft(name); setEditing(true); }}
         className="shrink-0 rounded p-0.5 text-ink-3 opacity-0 transition-opacity hover:text-kraft focus:opacity-100 group-hover/name:opacity-100"

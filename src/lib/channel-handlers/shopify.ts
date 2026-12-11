@@ -5,7 +5,7 @@ import { ensureSchema } from '@/lib/migrate';
 import { getShopifyToken, fetchShopifyIncoming, SHOPIFY_STORE, SHOPIFY_API_VERSION } from '@/lib/shopify';
 import { applyShopifyIncoming } from '@/lib/outbound';
 import { requestActor, withSyncLog } from '@/lib/sync-log';
-import { scheduleFullSheetSync } from '@/lib/sheets/hooks';
+import { scheduleFullSheetSync, sheetSyncSkipped } from '@/lib/sheets/hooks';
 
 type ShopifyVariant = {
   sku: string | null;
@@ -136,7 +136,7 @@ async function handle(request: NextRequest, sheetSync: boolean) {
   const incoming = await fetchShopifyIncoming(token);
   const deduction = await applyShopifyIncoming(incoming, actor);
 
-  if (sheetSync) scheduleFullSheetSync(actor === 'cron' ? 'cron' : 'shopify', actor);
+  if (sheetSync && !sheetSyncSkipped(request)) scheduleFullSheetSync(actor === 'cron' ? 'cron' : 'shopify', actor);
 
   return NextResponse.json({
     success: true,
