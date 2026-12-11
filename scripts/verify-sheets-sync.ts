@@ -74,6 +74,20 @@ async function main() {
   check('whole JSON key file is accepted',
     normalizePrivateKey(JSON.stringify({ type: 'service_account', private_key: privateKey })) === privateKey.trim() + '\n');
   check('garbage key is rejected', throws(() => normalizePrivateKey('not-a-key'), SheetsConfigError));
+  const pem = privateKey.trim() + '\n';
+  const sameKey = (raw: string) => { try { return normalizePrivateKey(raw) === pem; } catch { return false; } };
+  check('real newlines are accepted', sameKey(privateKey));
+  check('double-escaped \\\\n is accepted', sameKey(privateKey.trim().replace(/\n/g, '\\\\n')));
+  check('newlines flattened to spaces are accepted', sameKey(privateKey.trim().replace(/\n/g, ' ')));
+  check('newlines removed entirely are accepted', sameKey(privateKey.trim().replace(/\n/g, '')));
+  check('the whole "private_key": "…", line is accepted', sameKey(`"private_key": "${escaped}",`));
+  check('\\r\\n escapes are accepted', sameKey(privateKey.trim().replace(/\n/g, '\\r\\n')));
+  const truncated = escaped.slice(0, Math.floor(escaped.length / 2)) + '\\n-----END PRIVATE KEY-----';
+  check('a truncated key is rejected', throws(() => normalizePrivateKey(truncated), SheetsConfigError));
+  let leaked = false;
+  try { normalizePrivateKey(escaped.replace('-----END PRIVATE KEY-----', '')); }
+  catch (e) { leaked = e instanceof Error && e.message.includes(escaped.slice(40, 70)); }
+  check('error messages never include key material', !leaked);
 
   const baseEnv = {
     GOOGLE_SHEETS_SYNC_ENABLED: 'true',

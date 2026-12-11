@@ -6,6 +6,7 @@
  * GOOGLE_SHEETS_SPREADSHEET_ID and a redeploy — no code changes. See
  * docs/google-sheets-sync.md.
  */
+import { createPrivateKey } from 'node:crypto';
 
 /** Last row of the range the master workbook imports (`Glorious_Stok!B1:I120`). */
 export const SHEET_LAST_ROW = 120;
@@ -66,39 +67,70 @@ export class SheetsConfigError extends Error {
 /**
  * Turn a pasted private key into PEM.
  *
- * Vercel stores the key exactly as typed, which usually means the `\n`
- * escapes from the JSON key file arrive as two literal characters. Surrounding
- * quotes and the whole JSON key file are tolerated too, because both are easy
- * to paste by mistake.
+ * Vercel stores the key exactly as typed, and pasting mangles it in many
+ * ways: the `\n` escapes from the JSON key file arrive as literal characters
+ * (sometimes double-escaped), newlines become spaces, the whole
+ * `"private_key": "…",` line or the whole JSON file gets pasted, or quotes and
+ * a trailing comma come along. So rather than trusting the layout, find the
+ * BEGIN/END markers, keep only the base64 between them and rebuild the PEM.
+ * Node then parses it, so a key that is genuinely damaged is caught here.
+ *
+ * Error messages describe the shape of what was found, never its content.
  */
 export function normalizePrivateKey(raw: string): string {
   let key = raw.trim();
 
+  // The whole JSON key file.
   if (key.startsWith('{')) {
     try {
       const parsed = JSON.parse(key) as { private_key?: unknown };
-      if (typeof parsed.private_key === 'string') key = parsed.private_key.trim();
+      if (typeof parsed.private_key === 'string') key = parsed.private_key;
     } catch {
-      // Not JSON after all; fall through and let the PEM check report it.
+      // Not valid JSON; the marker search below still works on the raw text.
     }
   }
 
-  if (
-    key.length >= 2 &&
-    ((key.startsWith('"') && key.endsWith('"')) || (key.startsWith("'") && key.endsWith("'")))
-  ) {
-    key = key.slice(1, -1).trim();
-  }
+  // Literal escapes, including double-escaped ones, become real newlines.
+  key = key.replace(/\\+r\\+n|\\+n|\\+r/g, '\n');
 
-  key = key.replace(/\\r\\n|\\n/g, '\n').replace(/\r\n/g, '\n').trim();
+  const begin = /-----BEGIN ((?:RSA )?PRIVATE KEY)-----/.exec(key);
+  const end = begin ? /-----END ((?:RSA )?PRIVATE KEY)-----/.exec(key.slice(begin.index)) : null;
 
-  if (!/^-----BEGIN (RSA )?PRIVATE KEY-----\n[\s\S]+\n-----END (RSA )?PRIVATE KEY-----$/.test(key)) {
+  if (!begin || !end) {
+    const looksEncrypted = /ENCRYPTED PRIVATE KEY/.test(key);
     throw new SheetsConfigError(
-      'GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY is not a PEM private key. Paste the "private_key" ' +
-      'value from the service account JSON file, including the BEGIN/END lines.'
+      'GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY is not a PEM private key ' +
+      `(${key.length} characters; BEGIN line ${begin ? 'found' : 'missing'}, ` +
+      `END line ${end ? 'found' : 'missing'}${looksEncrypted ? '; the key is password-protected' : ''}). ` +
+      'Paste the "private_key" value from the service account JSON file, including the ' +
+      '-----BEGIN PRIVATE KEY----- and -----END PRIVATE KEY----- lines.'
     );
   }
-  return `${key}\n`;
+
+  const label = begin[1];
+  const bodyStart = begin.index + begin[0].length;
+  const bodyEnd = begin.index + end.index;
+  const body = key.slice(bodyStart, bodyEnd).replace(/[^A-Za-z0-9+/=]/g, '');
+  if (body.length < 100) {
+    throw new SheetsConfigError(
+      `GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY has BEGIN/END lines but only ${body.length} key characters ` +
+      'between them — the key looks cut short. Paste the complete "private_key" value.'
+    );
+  }
+
+  const lines = body.match(/.{1,64}/g) ?? [];
+  const pem = `-----BEGIN ${label}-----\n${lines.join('\n')}\n-----END ${label}-----\n`;
+
+  try {
+    createPrivateKey(pem);
+  } catch {
+    throw new SheetsConfigError(
+      `GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY has BEGIN/END lines and ${body.length} key characters, ` +
+      'but it is not a valid key — part of it may be missing or altered. Paste the "private_key" ' +
+      'value from a fresh JSON key file.'
+    );
+  }
+  return pem;
 }
 
 function flagOn(raw: string | undefined): boolean {
