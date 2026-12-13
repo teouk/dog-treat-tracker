@@ -12,17 +12,23 @@ import type { MenuItem } from '@/components/Menu';
 import Toast, { type Notice, type NoticeTone } from '@/components/Toast';
 import {
   IconChevron, IconCollapse, IconExpand, IconExternal, IconEyeOff, IconLayers, IconPencil,
-  IconRefresh, IconSearch, IconSettings, IconSortAsc, IconSortDesc, IconX, Spinner,
+  IconRefresh, IconSearch, IconSettings, IconSortAsc, IconSortDesc, IconX, IconCopy, IconCheck, IconClipboardCheck, Spinner,
 } from '@/components/Icons';
+import Dialog from '@/components/Dialog';
+import SkuDrawer from '@/components/SkuDrawer';
+import type { SkuMeta } from '@/lib/sku-meta';
 import {
   type InventoryItem, type Channel, type StatusFilter, type Status, type ProductGroup,
-  LOW_STOCK_THRESHOLD, statusOf, totalStock, buildGroups,
+  statusOf, itemStatus, thresholdOf, totalStock, buildGroups, compareBox, stockValue,
 } from '@/lib/inventory-view';
-import { count, formatWhen, plural } from '@/lib/format';
+import { count, formatWhen, gbp, plural } from '@/lib/format';
+import { restockText } from '@/lib/restock';
+import FbaFigure, { sumBreakdown } from '@/components/FbaFigure';
+import BoxBadge, { boxesOf } from '@/components/BoxBadge';
 import { displayName } from '@/lib/product-name';
 import { useNow } from '@/lib/use-now';
 
-type SortKey = 'priority' | 'name-asc' | 'name-desc' | 'stock-asc' | 'stock-desc';
+type SortKey = 'priority' | 'box' | 'name-asc' | 'name-desc' | 'stock-asc' | 'stock-desc';
 
 /** GET /api/sheets/status — see src/lib/sheets/sync.ts. */
 type SheetStatus = {
@@ -42,6 +48,7 @@ const SHEET_PENDING_WARN_MS = 60_000;
 
 const SORTS: Array<{ key: SortKey; label: string }> = [
   { key: 'priority', label: 'Priority (low first)' },
+  { key: 'box', label: 'Box No' },
   { key: 'name-asc', label: 'Name A–Z' },
   { key: 'name-desc', label: 'Name Z–A' },
   { key: 'stock-asc', label: 'Stock low–high' },
@@ -62,12 +69,42 @@ function storedSort(): SortKey {
 }
 
 /**
+ * Count mode survives a reload within the tab (a count is interrupted by
+ * phone calls and deliveries), but not into tomorrow's session.
+ */
+const COUNT_STORAGE_KEY = 'inv.count';
+type CountState = { on: boolean; verified: string[] };
+
+function storedCount(): CountState {
+  try {
+    const v = JSON.parse(window.sessionStorage.getItem(COUNT_STORAGE_KEY) || 'null');
+    if (v && typeof v.on === 'boolean' && Array.isArray(v.verified)) {
+      return { on: v.on, verified: v.verified.filter((x: unknown): x is string => typeof x === 'string') };
+    }
+  } catch {
+    // No storage, or something unreadable in it: start a fresh count.
+  }
+  return { on: false, verified: [] };
+}
+
+function saveCount(on: boolean, verified: Set<string>) {
+  try {
+    window.sessionStorage.setItem(COUNT_STORAGE_KEY, JSON.stringify({ on, verified: [...verified] }));
+  } catch {
+    // Progress is not kept across a reload on this device; the count goes on.
+  }
+}
+
+/**
  * Priority order: what needs action first. Low stock is the reorder list, so
  * it leads (lowest first); healthy stock follows; out of stock goes last —
  * by default it is hidden altogether.
  */
 const RANK: Record<Status, number> = { low: 0, in: 1, out: 2 };
-const rankOf = (i: InventoryItem) => RANK[statusOf(totalStock(i))];
+const rankOf = (i: InventoryItem) => RANK[itemStatus(i)];
+
+/** Shelf order: box by box (13, 16, 161, Y16), SKUs without a box last. */
+const byBox = (a: InventoryItem, b: InventoryItem) => compareBox(a.box_no, b.box_no) || a.sku.localeCompare(b.sku);
 
 function byPriority(a: InventoryItem, b: InventoryItem) {
   const ra = rankOf(a), rb = rankOf(b);
@@ -150,7 +187,11 @@ export default function InventoryDashboard() {
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [channel, setChannel] = useState<Channel>('all');
-  const [sort, setSort] = useState<SortKey>(storedSort);
+  // Count mode walks the shelves, so it starts in box order.
+  const [sort, setSort] = useState<SortKey>(() => (storedCount().on ? 'box' : storedSort()));
+  const [countMode, setCountMode] = useState(() => storedCount().on);
+  /** SKUs whose DEPO figure has been checked against the shelf in this count. */
+  const [verified, setVerified] = useState<Set<string>>(() => new Set(storedCount().verified));
   // On by default every visit: the page opens on stock that needs action.
   const [hideOut, setHideOut] = useState(true);
   const [shopifyConnected, setShopifyConnected] = useState(false);
@@ -166,6 +207,10 @@ export default function InventoryDashboard() {
   /** Progress of a Sync all run; `pending` are the channels still to go. */
   const [syncAllRun, setSyncAllRun] = useState<{ label: string; step: number; total: number; pending: ChannelKey[] } | null>(null);
   const [editNotice, setEditNotice] = useState<Notice | null>(null);
+  /** The restock list, when the clipboard was not available to take it. */
+  const [restockFallback, setRestockFallback] = useState<string | null>(null);
+  /** The SKU whose details drawer is open. */
+  const [drawerSku, setDrawerSku] = useState<string | null>(null);
 
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const editTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -647,11 +692,18 @@ export default function InventoryDashboard() {
 
   function chooseSort(next: SortKey) {
     setSort(next);
+    // A sort picked mid-count is for this count only.
+    if (countMode) return;
     try {
       window.localStorage.setItem(SORT_STORAGE_KEY, next);
     } catch {
       // Not remembered on this device; the choice still applies now.
     }
+  }
+
+  /** Box No, unit cost or alert saved in the drawer: no refetch, nothing else moved. */
+  function applyMeta(sku: string, meta: SkuMeta) {
+    setInventory(prev => prev.map(i => (i.sku === sku ? { ...i, ...meta } : i)));
   }
 
   function applyGroupName(groupKey: string, name: string, isOverride: boolean) {
@@ -661,6 +713,38 @@ export default function InventoryDashboard() {
         : i
     ));
     if (!isOverride) fetchInventory();
+  }
+
+  function toggleCountMode() {
+    const on = !countMode;
+    setCountMode(on);
+    setSort(on ? 'box' : storedSort());
+    saveCount(on, verified);
+  }
+
+  /** Enter on a DEPO figure, or a save, in Count mode. */
+  function markVerified(sku: string) {
+    setVerified(prev => {
+      if (prev.has(sku)) return prev;
+      const next = new Set(prev).add(sku);
+      saveCount(true, next);
+      return next;
+    });
+  }
+
+  function toggleVerified(sku: string) {
+    setVerified(prev => {
+      const next = new Set(prev);
+      if (!next.delete(sku)) next.add(sku);
+      saveCount(true, next);
+      return next;
+    });
+  }
+
+  function restartCount() {
+    const none = new Set<string>();
+    setVerified(none);
+    saveCount(countMode, none);
   }
 
   function toggle(key: string) {
@@ -698,13 +782,33 @@ export default function InventoryDashboard() {
   const stats = useMemo(() => {
     let inStock = 0, low = 0, out = 0;
     for (const item of channelItems) {
-      const s = statusOf(totalStock(item));
+      const s = itemStatus(item);
       if (s === 'out') out++;
       else if (s === 'low') low++;
       else inStock++;
     }
     return { products: allGroups.length, skus: channelItems.length, inStock, low, out };
   }, [allGroups, channelItems]);
+
+  /**
+   * What the stock is worth at cost, across the whole catalogue whatever the
+   * tab or filter: (DEPO + FBA) × unit cost, as GLORIOUS!J113 adds it up.
+   * SKUs with stock but no cost count as nothing and are named as unpriced.
+   */
+  const valuation = useMemo(() => {
+    let depo = 0, fba = 0, priced = 0, unpriced = 0;
+    for (const item of inventory) {
+      if (item.unit_cost === null || item.unit_cost === undefined) {
+        if (totalStock(item) > 0) unpriced++;
+        continue;
+      }
+      priced++;
+      const v = stockValue(item);
+      depo += v.depo;
+      fba += v.fba;
+    }
+    return { depo, fba, total: depo + fba, priced, unpriced };
+  }, [inventory]);
 
   const query = searchQuery.trim().toLowerCase();
   const searching = query !== '';
@@ -715,20 +819,23 @@ export default function InventoryDashboard() {
    * looks through them — someone looking up a SKU to restock must never be told
    * it does not exist — and the Out of stock tile shows nothing else.
    */
-  const hidingOut = hideOut && statusFilter === 'all' && !searching;
+  const hidingOut = hideOut && statusFilter === 'all' && !searching && !countMode;
 
-  const { groups, skuCount, outMatches, otherStatusMatches } = useMemo(() => {
+  const { groups, skuCount, outMatches, otherStatusMatches, shownItems } = useMemo(() => {
+    // "#Y33" and "y33" both find box Y33.
+    const boxQuery = query.replace(/^#\s*/, '');
     const matches = (i: InventoryItem) =>
       !query ||
       i.group_name.toLowerCase().includes(query) ||
       i.sku.toLowerCase().includes(query) ||
       (i.variant_label || '').toLowerCase().includes(query) ||
-      (i.product_name || '').toLowerCase().includes(query);
+      (i.product_name || '').toLowerCase().includes(query) ||
+      (!!boxQuery && !!i.box_no && i.box_no.toLowerCase().includes(boxQuery));
 
     // Filter SKUs first, then group what is left: a search for "15cm" or the
     // Out of stock filter shows just the matching variations of each family.
     const visible = channelItems.filter(i => {
-      const s = statusOf(totalStock(i));
+      const s = itemStatus(i);
       if (statusFilter !== 'all' && s !== statusFilter) return false;
       if (hidingOut && s === 'out') return false;
       return matches(i);
@@ -755,6 +862,11 @@ export default function InventoryDashboard() {
         for (const g of list) g.items.sort(byPriority);
         break;
       }
+      case 'box': {
+        for (const g of list) g.items.sort(byBox);
+        list.sort((a, b) => compareBox(a.items[0].box_no, b.items[0].box_no) || byName(a, b));
+        break;
+      }
       case 'name-asc':
         list.sort(byName);
         break;
@@ -773,13 +885,24 @@ export default function InventoryDashboard() {
     return {
       groups: list,
       skuCount: visible.length,
-      outMatches: searching ? visible.filter(i => statusOf(totalStock(i)) === 'out').length : 0,
+      outMatches: searching ? visible.filter(i => itemStatus(i) === 'out').length : 0,
       // A tile can hide what a search is looking for; say so in the empty state.
       otherStatusMatches: searching && statusFilter !== 'all' && visible.length === 0
         ? channelItems.filter(matches).length
         : 0,
+      shownItems: list.flatMap(g => g.items),
     };
   }, [channelItems, statusFilter, hidingOut, query, searching, sort]);
+
+  /**
+   * Count mode lists SKUs, not families: a family's variations can sit in
+   * different boxes, and the walk goes box by box.
+   */
+  const countItems = useMemo(
+    () => (!countMode ? [] : sort === 'box' ? [...shownItems].sort(byBox) : shownItems),
+    [countMode, shownItems, sort],
+  );
+  const countDone = countItems.filter(i => verified.has(i.sku)).length;
 
   const families = groups.filter(g => (family.get(g.key)?.size || 0) > 1);
   const allExpanded = families.length > 0 && families.every(g => expanded.has(g.key));
@@ -821,6 +944,8 @@ export default function InventoryDashboard() {
   const showEbay = channel === 'all' || channel === 'ebay';
   // Product, FBA, DEPO, Total, Status, plus Shopify and eBay when shown.
   const colSpan = 5 + (showShopify ? 1 : 0) + (showEbay ? 1 : 0);
+
+  const drawerItem = drawerSku ? inventory.find(i => i.sku === drawerSku) ?? null : null;
 
   const channelTabs: Array<{ key: Channel; label: string; short: string }> = [
     { key: 'all', label: 'All channels', short: 'All' },
@@ -968,14 +1093,31 @@ export default function InventoryDashboard() {
       sub: plural(stats.products, 'product'),
       text: 'text-ink', bar: 'bg-kraft',
     },
-    { key: 'in', value: stats.inStock, label: 'In stock', sub: `Over ${LOW_STOCK_THRESHOLD} units`, text: 'text-ok', bar: 'bg-ok' },
-    { key: 'low', value: stats.low, label: 'Low stock', sub: `1–${LOW_STOCK_THRESHOLD} units`, text: 'text-low', bar: 'bg-low' },
+    { key: 'in', value: stats.inStock, label: 'In stock', sub: 'Above alert', text: 'text-ok', bar: 'bg-ok' },
+    { key: 'low', value: stats.low, label: 'Low stock', sub: 'At or below alert', text: 'text-low', bar: 'bg-low' },
     { key: 'out', value: stats.out, label: 'Out of stock', sub: 'No units left', text: 'text-out', bar: 'bg-out' },
   ];
 
   function clearFilters() {
     setSearchQuery('');
     setStatusFilter('all');
+  }
+
+  /**
+   * The SKUs on screen as a plain list in shelf order, for a restock run or a
+   * message to the supplier. If the browser refuses the clipboard, the list
+   * opens in a dialog to copy by hand.
+   */
+  async function copyRestockList() {
+    const label = statusFilter === 'out' ? 'Out of stock' : 'Low stock';
+    const date = new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
+    const text = restockText(shownItems, `Restock list · ${label} · ${date}`);
+    try {
+      await navigator.clipboard.writeText(text);
+      flash(`Copied ${plural(shownItems.length, 'SKU')} to the clipboard, in box order`, 4000);
+    } catch {
+      setRestockFallback(text);
+    }
   }
 
   function sortBy(column: 'name' | 'stock') {
@@ -1027,6 +1169,7 @@ export default function InventoryDashboard() {
           now={now}
           menuItems={menuItems}
           onReceive={() => setShowReceive(true)}
+          countMode={{ on: countMode, onToggle: toggleCountMode }}
           syncAll={{
             onClick: () => void syncAll(),
             disabled: anyBusy,
@@ -1039,12 +1182,32 @@ export default function InventoryDashboard() {
           <div className="mt-3"><StaleWarning days={amazonStaleDays} /></div>
         )}
 
+        {countMode && (
+          <CountBanner
+            done={countDone}
+            total={countItems.length}
+            onRestart={restartCount}
+            onExit={toggleCountMode}
+            className="sticky top-0 z-30 -mx-4 mt-3 flex rounded-none border-x-0 md:hidden"
+          />
+        )}
+
         {/* Sticky on wider screens: overview, filters and sort stay in reach down a long list. */}
         <div ref={filtersRef} className="z-20 bg-canvas pb-3 pt-4 md:sticky md:top-0">
+          {countMode && (
+            <CountBanner
+              done={countDone}
+              total={countItems.length}
+              onRestart={restartCount}
+              onExit={toggleCountMode}
+              className="mb-3 hidden md:flex"
+            />
+          )}
+          <div className="overflow-hidden rounded-lg border border-line bg-surface xl:flex">
           <div
             role="group"
             aria-label="Filter by stock status"
-            className="grid grid-cols-2 divide-line-soft overflow-hidden rounded-lg border border-line bg-surface max-sm:[&>*:nth-child(-n+2)]:border-b max-sm:[&>*:nth-child(-n+2)]:border-line-soft max-sm:[&>*:nth-child(odd)]:border-r max-sm:[&>*:nth-child(odd)]:border-line-soft sm:grid-cols-4 sm:divide-x"
+            className="grid grid-cols-2 divide-line-soft max-sm:[&>*:nth-child(-n+2)]:border-b max-sm:[&>*:nth-child(-n+2)]:border-line-soft max-sm:[&>*:nth-child(odd)]:border-r max-sm:[&>*:nth-child(odd)]:border-line-soft sm:grid-cols-4 sm:divide-x xl:min-w-0 xl:flex-[4]"
           >
             {tiles.map(t => {
               const active = statusFilter === t.key;
@@ -1062,12 +1225,15 @@ export default function InventoryDashboard() {
                   </span>
                   <span className="min-w-0">
                     <span className={`block truncate text-sm font-semibold ${active ? 'text-ink' : 'text-ink-2'}`}>{t.label}</span>
-                    <span className="block truncate text-xs text-ink-3">{t.sub}</span>
+                    {/* Wraps rather than truncates in the narrow phone tiles. */}
+                    <span className="block text-xs leading-snug text-ink-3 sm:truncate">{t.sub}</span>
                   </span>
                   <span aria-hidden className={`absolute inset-x-0 bottom-0 h-0.5 ${active ? t.bar : 'bg-transparent'}`} />
                 </button>
               );
             })}
+          </div>
+          <StockValueTile value={valuation} loading={fetching} />
           </div>
 
           <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -1113,23 +1279,25 @@ export default function InventoryDashboard() {
             </div>
 
             <button
-              aria-pressed={hideOut}
-              aria-disabled={statusFilter !== 'all' || undefined}
-              onClick={() => { if (statusFilter === 'all') setHideOut(h => !h); }}
+              aria-pressed={hideOut && !countMode}
+              aria-disabled={statusFilter !== 'all' || countMode || undefined}
+              onClick={() => { if (statusFilter === 'all' && !countMode) setHideOut(h => !h); }}
               title={
-                statusFilter !== 'all'
+                countMode
+                  ? 'Count mode lists every SKU, out of stock included'
+                  : statusFilter !== 'all'
                   ? 'Applies to the All SKUs view'
                   : searching && hideOut
                     ? 'Out-of-stock matches are shown while searching'
                     : hideOut ? 'Show out-of-stock SKUs too' : 'Hide SKUs with no FBA or DEPO stock'
               }
               className={`inline-flex h-9 items-center gap-1.5 rounded-md border px-2.5 text-[13px] font-semibold transition-colors aria-disabled:cursor-not-allowed aria-disabled:opacity-50 ${
-                hideOut
+                hideOut && !countMode
                   ? 'border-[color-mix(in_oklab,var(--kraft)_55%,var(--line))] bg-raised text-ink'
                   : 'border-line bg-surface text-ink-2 hover:text-ink'
               }`}
             >
-              <IconEyeOff size={15} className={hideOut ? 'text-kraft' : ''} />
+              <IconEyeOff size={15} className={hideOut && !countMode ? 'text-kraft' : ''} />
               Hide out of stock
               <span className="font-medium text-ink-3">{count(stats.out)}</span>
             </button>
@@ -1149,8 +1317,12 @@ export default function InventoryDashboard() {
 
             <button
               onClick={() => setExpanded(allExpanded ? new Set() : new Set(families.map(g => g.key)))}
-              disabled={filtering || families.length === 0}
-              title={filtering ? 'Matching variations are already shown while a search or status filter is on' : undefined}
+              disabled={countMode || filtering || families.length === 0}
+              title={
+                countMode
+                  ? 'Count mode lists every variation'
+                  : filtering ? 'Matching variations are already shown while a search or status filter is on' : undefined
+              }
               className="inline-flex h-9 items-center gap-1.5 rounded-md border border-line bg-surface px-2.5 text-[13px] font-semibold text-ink-2 transition-colors hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
             >
               {allExpanded ? <IconCollapse size={15} /> : <IconExpand size={15} />}
@@ -1178,25 +1350,49 @@ export default function InventoryDashboard() {
                     Clear filters
                   </button>
                 )}
+                {(statusFilter === 'low' || statusFilter === 'out') && skuCount > 0 && (
+                  <button
+                    onClick={() => void copyRestockList()}
+                    title="Box No · SKU · Product · DEPO / FBA · Alert, in box order"
+                    className="ml-3 inline-flex items-center gap-1 align-middle font-semibold text-kraft hover:underline"
+                  >
+                    <IconCopy size={14} /> Copy restock list
+                  </button>
+                )}
               </>
             )}
           </p>
-          <p className="hidden items-center gap-1.5 text-ink-3 lg:flex">
+          <p className={`hidden items-center gap-1.5 text-ink-3 ${countMode ? '' : 'lg:flex'}`}>
             <IconPencil size={13} className="text-kraft" />
             DEPO: type <Kbd>120</Kbd>, <Kbd>+50</Kbd> or <Kbd>−12</Kbd> · <Kbd>↑</Kbd><Kbd>↓</Kbd> (Shift ×10) ·
             <Kbd>Enter</Kbd> saves and moves down · <Kbd>⌘Z</Kbd> undoes
           </p>
         </div>
 
+        {countMode && (
+          <CountTable
+            items={countItems}
+            byBox={sort === 'box'}
+            verified={verified}
+            thBase={thBase}
+            empty={groups.length === 0 ? (fetching || !empty ? null : empty) : null}
+            onStock={applyStock}
+            onSaved={onDepoSaved}
+            onConfirm={markVerified}
+            onToggleVerified={toggleVerified}
+            onOpen={setDrawerSku}
+          />
+        )}
+
         {/* Desktop table */}
-        <div className="hidden overflow-clip rounded-lg border border-line bg-surface md:block">
+        <div className={`hidden overflow-clip rounded-lg border border-line bg-surface ${countMode ? '' : 'md:block'}`}>
           <table className="w-full border-separate border-spacing-0">
             <thead>
               <tr className="text-left">
                 <th className={`${thBase} pl-4`}>
-                  <SortHeader label="Product" caption="Name and SKU" active={sort.startsWith('name')} dir={sort === 'name-desc' ? 'desc' : 'asc'} onClick={() => sortBy('name')} />
+                  <SortHeader label="Product" caption="Name, SKU and box" active={sort.startsWith('name')} dir={sort === 'name-desc' ? 'desc' : 'asc'} onClick={() => sortBy('name')} />
                 </th>
-                <th className={`${thBase} w-[100px] text-right`}><ColHead label="FBA" caption="from Amazon" /></th>
+                <th className={`${thBase} w-[124px] text-right`}><ColHead label="FBA" caption="from Amazon" /></th>
                 <th className={`${thBase} depo-band w-[200px] !border-b-2 !border-b-kraft pr-4 text-right`}>
                   <span className="flex items-center justify-end gap-1.5 text-[13px] font-semibold text-kraft">
                     <IconPencil size={13} /> DEPO
@@ -1226,6 +1422,7 @@ export default function InventoryDashboard() {
                   onStock={applyStock}
                   onSaved={onDepoSaved}
                   onRenamed={applyGroupName}
+                  onOpen={setDrawerSku}
                 />
               ))}
               {groups.length === 0 && (
@@ -1250,7 +1447,7 @@ export default function InventoryDashboard() {
           which would make the wrapper a scroll container and break the
           sticky header on the desktop table.
         */}
-        <div className="space-y-2.5 md:hidden">
+        <div className={`space-y-2.5 md:hidden ${countMode ? 'hidden' : ''}`}>
           {groups.map(group => (
             <MobileCard
               key={group.key}
@@ -1262,6 +1459,7 @@ export default function InventoryDashboard() {
               onToggle={toggle}
               onStock={applyStock}
               onSaved={onDepoSaved}
+              onOpen={setDrawerSku}
             />
           ))}
           {groups.length === 0 && (
@@ -1293,6 +1491,36 @@ export default function InventoryDashboard() {
         ]}
       />
 
+      {drawerItem && (
+        <SkuDrawer
+          key={drawerItem.sku}
+          item={drawerItem}
+          status={<StatusPill status={itemStatus(drawerItem)} />}
+          onClose={() => setDrawerSku(null)}
+          onMetaSaved={applyMeta}
+        />
+      )}
+
+      <Dialog
+        open={restockFallback !== null}
+        onClose={() => setRestockFallback(null)}
+        title="Restock list"
+        description="This browser did not allow copying. Select the list and copy it from here."
+        width="lg"
+      >
+        <div className="p-5">
+          <textarea
+            readOnly
+            autoFocus
+            value={restockFallback ?? ''}
+            onFocus={e => e.currentTarget.select()}
+            rows={14}
+            aria-label="Restock list"
+            className="w-full resize-y rounded-md border border-line bg-sunken p-3 font-mono text-xs leading-relaxed text-ink outline-none focus:border-kraft"
+          />
+        </div>
+      </Dialog>
+
       {showReceive && (
         <BulkReceiveModal
           inventory={inventory}
@@ -1307,6 +1535,244 @@ export default function InventoryDashboard() {
       )}
     </div>
     </DataVersion.Provider>
+  );
+}
+
+/** Where a count stands, with the way out. Sticky, so it stays in view down the list. */
+function CountBanner({ done, total, onRestart, onExit, className }: {
+  done: number;
+  total: number;
+  onRestart: () => void;
+  onExit: () => void;
+  className: string;
+}) {
+  const pct = total ? Math.round((done / total) * 100) : 0;
+  return (
+    <div
+      className={`items-center gap-3 border border-[color-mix(in_oklab,var(--kraft)_50%,var(--line))] bg-[color-mix(in_oklab,var(--kraft)_10%,var(--surface))] px-4 py-2 sm:rounded-lg ${className}`}
+    >
+      <IconClipboardCheck size={18} className="shrink-0 text-kraft" />
+      <p role="status" className="min-w-0 text-sm text-ink">
+        <span className="font-semibold">Count mode</span>
+        <span className="text-ink-2"> · {count(done)} of {plural(total, 'SKU')} verified</span>
+      </p>
+      <span aria-hidden className="hidden h-1.5 w-28 shrink-0 overflow-hidden rounded-full bg-sunken sm:block">
+        <span className="block h-full rounded-full bg-ok transition-[width] duration-300" style={{ width: `${pct}%` }} />
+      </span>
+      <span className="flex-1" />
+      <p className="hidden items-center gap-1.5 text-xs text-ink-3 xl:flex">
+        <Kbd>Enter</Kbd> confirms the shelf matches and moves down · type the count to correct it
+      </p>
+      {done > 0 && (
+        <button onClick={onRestart} className="hidden whitespace-nowrap text-xs font-semibold text-ink-2 hover:text-ink sm:block">
+          Start over
+        </button>
+      )}
+      <button
+        onClick={onExit}
+        className="inline-flex h-8 shrink-0 items-center rounded-md border border-line bg-surface px-3 text-[13px] font-semibold text-ink transition-colors hover:border-kraft"
+      >
+        Exit
+      </button>
+    </div>
+  );
+}
+
+/** Ticked once a SKU's DEPO figure has been checked against the shelf. */
+function VerifyToggle({ sku, on, onToggle }: { sku: string; on: boolean; onToggle: (sku: string) => void }) {
+  return (
+    <button
+      type="button"
+      onClick={() => onToggle(sku)}
+      aria-pressed={on}
+      aria-label={`${sku} verified`}
+      title={on ? 'Verified. Click to count it again' : 'Mark as verified without changing the figure'}
+      className={`inline-flex h-11 shrink-0 items-center justify-center gap-1.5 rounded-md border px-3 text-sm font-semibold transition-colors ${
+        on
+          ? 'border-[color-mix(in_oklab,var(--ok)_55%,var(--line))] bg-[color-mix(in_oklab,var(--ok)_14%,transparent)] text-ok'
+          : 'border-line text-ink-3 hover:border-ok hover:text-ok'
+      }`}
+    >
+      <IconCheck size={18} />
+      <span className="max-sm:sr-only">{on ? 'Verified' : 'Verify'}</span>
+    </button>
+  );
+}
+
+/**
+ * Count mode: one row per SKU in shelf order with an oversized DEPO field,
+ * and nothing else to read. Enter on a figure that matches the shelf
+ * confirms it and moves down; typing the shelf count corrects it, saved and
+ * synced to the Sheet exactly as anywhere else.
+ */
+function CountTable({ items, byBox, verified, thBase, empty, onStock, onSaved, onConfirm, onToggleVerified, onOpen }: {
+  items: InventoryItem[];
+  byBox: boolean;
+  verified: Set<string>;
+  thBase: string;
+  empty: { message: string; actions: Array<{ label: string; onClick: () => void }> } | null;
+  onStock: (sku: string, next: number) => void;
+  onSaved: (save: DepoSave) => void;
+  onConfirm: (sku: string) => void;
+  onToggleVerified: (sku: string) => void;
+  onOpen: (sku: string) => void;
+}) {
+  // In box order, each box is labelled once and boxes are ruled apart.
+  const boxStarts = (i: number) => byBox && (i === 0 || items[i - 1].box_no !== items[i].box_no);
+  const productOf = (i: InventoryItem) => displayName(i.group_name);
+  const labelOf = (i: InventoryItem) => `${productOf(i)} ${i.variant_label || ''}`.trim();
+
+  const nothing = items.length === 0 && (
+    empty ? <EmptyState {...empty} /> : <span className="inline-flex items-center gap-2 text-sm text-ink-2"><Spinner /> Loading inventory…</span>
+  );
+
+  return (
+    <>
+      <div className="hidden overflow-clip rounded-lg border border-line bg-surface md:block">
+        <table className="w-full border-separate border-spacing-0">
+          <thead>
+            <tr className="text-left">
+              <th className={`${thBase} w-[120px] pl-4`}><ColHead label="Box" caption="shelf order" /></th>
+              <th className={thBase}><ColHead label="Product" caption="Name and SKU" /></th>
+              <th className={`${thBase} depo-band w-[300px] !border-b-2 !border-b-kraft pr-4 text-right`}>
+                <span className="flex items-center justify-end gap-1.5 text-[13px] font-semibold text-kraft">
+                  <IconPencil size={13} /> DEPO
+                </span>
+                <span className="block text-[11.5px] text-ink-3">on the shelf</span>
+              </th>
+              <th className={`${thBase} w-[150px] pr-4 text-right`}><ColHead label="Checked" caption="Enter or tick" /></th>
+            </tr>
+          </thead>
+          <tbody>
+            {items.map((item, i) => {
+              const on = verified.has(item.sku);
+              const ruled = boxStarts(i) && i > 0;
+              const td = `border-b border-line-soft px-3 py-2.5 ${ruled ? 'border-t-2 border-t-line' : ''}`;
+              return (
+                <tr key={item.sku} className={on ? 'bg-[color-mix(in_oklab,var(--ok)_6%,transparent)]' : ''}>
+                  <td className={`${td} pl-4 align-middle`}>
+                    {item.box_no
+                      ? (!byBox || boxStarts(i)) && <span className="font-mono text-lg font-semibold text-ink">#{item.box_no}</span>
+                      : <span className="text-xs text-ink-3">No box</span>}
+                  </td>
+                  <td className={td}>
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      onClick={() => onOpen(item.sku)}
+                      className="block max-w-full truncate text-left text-sm font-semibold text-ink transition-colors hover:text-kraft"
+                    >
+                      {productOf(item)}
+                      {item.variant_label && <span className="font-medium text-ink-2"> · {item.variant_label}</span>}
+                    </button>
+                    <p className="mt-0.5 text-xs"><SkuLink sku={item.sku} onOpen={onOpen} /></p>
+                  </td>
+                  <td className={`${td} depo-band pr-4 text-right`}>
+                    <StockAdjuster
+                      large
+                      sku={item.sku}
+                      label={labelOf(item)}
+                      value={item.shop_stock || 0}
+                      onChange={onStock}
+                      onSaved={onSaved}
+                      onConfirm={onConfirm}
+                    />
+                  </td>
+                  <td className={`${td} pr-4 text-right`}>
+                    <VerifyToggle sku={item.sku} on={on} onToggle={onToggleVerified} />
+                  </td>
+                </tr>
+              );
+            })}
+            {items.length === 0 && (
+              <tr><td colSpan={4} className="px-4 py-16 text-center">{nothing}</td></tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      <div className="space-y-2 md:hidden">
+        {items.map((item, i) => {
+          const on = verified.has(item.sku);
+          return (
+            <div key={item.sku}>
+              {byBox && boxStarts(i) && (
+                <p className={`mb-1.5 font-mono text-base font-semibold text-ink ${i === 0 ? '' : 'mt-4'}`}>
+                  {item.box_no ? `#${item.box_no}` : <span className="font-sans text-sm text-ink-3">No box</span>}
+                </p>
+              )}
+              <div className={`rounded-lg border bg-surface p-3 ${on ? 'border-[color-mix(in_oklab,var(--ok)_45%,var(--line))]' : 'border-line'}`}>
+                <div className="flex items-start justify-between gap-3">
+                  <button type="button" onClick={() => onOpen(item.sku)} aria-haspopup="dialog" className="min-w-0 text-left">
+                    <p className="truncate text-sm font-semibold text-ink">{productOf(item)}</p>
+                    <p className="flex items-center gap-2 text-xs text-ink-2">
+                      {item.variant_label && <span className="truncate">{item.variant_label}</span>}
+                      <span className="code truncate">{item.sku}</span>
+                      {!byBox && <BoxBadge box={item.box_no} />}
+                    </p>
+                  </button>
+                  <VerifyToggle sku={item.sku} on={on} onToggle={onToggleVerified} />
+                </div>
+                <div className="depo-band -mx-3 -mb-3 mt-3 rounded-b-lg border-t border-line-soft px-3 py-3">
+                  <StockAdjuster
+                    block
+                    sku={item.sku}
+                    label={labelOf(item)}
+                    value={item.shop_stock || 0}
+                    onChange={onStock}
+                    onSaved={onSaved}
+                    onConfirm={onConfirm}
+                  />
+                </div>
+              </div>
+            </div>
+          );
+        })}
+        {items.length === 0 && <div className="py-14 text-center">{nothing}</div>}
+      </div>
+    </>
+  );
+}
+
+/**
+ * What the stock is worth at cost. Not a filter: it covers the whole
+ * catalogue, so it sits beside the status tiles rather than among them.
+ */
+function StockValueTile({ value, loading }: {
+  value: { total: number; depo: number; fba: number; priced: number; unpriced: number };
+  loading: boolean;
+}) {
+  const shell = 'flex items-center gap-3 border-t border-line-soft px-4 py-2.5 xl:min-w-0 xl:flex-[1.5] xl:border-l xl:border-t-0';
+  if (!loading && value.priced === 0) {
+    return (
+      <div className={shell} title="Add a unit cost in any SKU's details, or import them with npm run workbook:import-costs">
+        <span aria-hidden className="type-wide min-w-[2.5ch] text-2xl font-semibold leading-none text-ink-3 opacity-50">£</span>
+        <span className="min-w-0">
+          <span className="block truncate text-sm font-semibold text-ink-2">Set unit costs</span>
+          <span className="block truncate text-xs text-ink-3">to see what the stock is worth</span>
+        </span>
+      </div>
+    );
+  }
+  const breakdown = `DEPO ${gbp(value.depo)} · FBA ${gbp(value.fba)}`;
+  return (
+    <div
+      className={shell}
+      title={`(DEPO + FBA) × unit cost, all products.${value.unpriced ? ` ${plural(value.unpriced, 'SKU')} with stock have no unit cost and count as £0.` : ''}`}
+    >
+      <span className="type-wide text-2xl font-semibold leading-none text-ink">{loading ? '–' : gbp(value.total)}</span>
+      <span className="min-w-0">
+        <span className="flex items-baseline gap-2">
+          <span className="truncate text-sm font-semibold text-ink-2">Stock value</span>
+          {!loading && value.unpriced > 0 && (
+            <span className="shrink-0 text-xs font-medium text-[color-mix(in_oklab,var(--low)_75%,var(--ink-3))]">
+              {plural(value.unpriced, 'SKU')} unpriced
+            </span>
+          )}
+        </span>
+        <span className="block truncate text-xs text-ink-3">{loading ? 'at cost' : breakdown}</span>
+      </span>
+    </div>
   );
 }
 
@@ -1408,9 +1874,9 @@ function DepoSum({ value }: { value: number }) {
   );
 }
 
-function TotalCell({ total, strong }: { total: number; strong?: boolean }) {
+function TotalCell({ total, threshold, strong }: { total: number; threshold: number; strong?: boolean }) {
   // Zero is muted rather than red: the row's Out pill already says it.
-  const s = statusOf(total);
+  const s = statusOf(total, threshold);
   const color = s === 'out' ? ZERO : s === 'low' ? 'text-low' : 'text-ink';
   return (
     <span className={`text-sm ${strong ? 'font-bold' : 'font-semibold'} ${color}`}>
@@ -1419,10 +1885,38 @@ function TotalCell({ total, strong }: { total: number; strong?: boolean }) {
   );
 }
 
+/** A SKU code that opens its details. */
+function SkuLink({ sku, onOpen }: { sku: string; onOpen: (sku: string) => void }) {
+  return (
+    <button
+      type="button"
+      onClick={e => { e.stopPropagation(); onOpen(sku); }}
+      aria-haspopup="dialog"
+      aria-label={`${sku}, show details`}
+      title="Show details"
+      className="code rounded text-ink-2 underline-offset-2 transition-colors hover:text-kraft hover:underline focus-visible:outline-none focus-visible:shadow-[0_0_0_1px_var(--kraft)]"
+    >
+      {sku}
+    </button>
+  );
+}
+
+/** Where a family lives: its box when the variations share one, else how many. */
+function FamilyBoxes({ items }: { items: InventoryItem[] }) {
+  const boxes = boxesOf(items).sort(compareBox);
+  if (boxes.length === 0) return null;
+  if (boxes.length === 1) return <BoxBadge box={boxes[0]} />;
+  return (
+    <span className="font-mono text-[11px] text-ink-3" title={`Boxes ${boxes.map(b => `#${b}`).join(', ')}`}>
+      #{boxes[0]} +{boxes.length - 1}
+    </span>
+  );
+}
+
 /** A product family as a whole, before filters: size and how many SKUs are out or low. */
 type FamilyStats = { size: number; out: number; low: number };
 
-function GroupRows({ group, fam, open, showShopify, showEbay, onToggle, onStock, onSaved, onRenamed }: {
+function GroupRows({ group, fam, open, showShopify, showEbay, onToggle, onStock, onSaved, onRenamed, onOpen }: {
   group: ProductGroup;
   fam: FamilyStats;
   open: boolean;
@@ -1432,6 +1926,7 @@ function GroupRows({ group, fam, open, showShopify, showEbay, onToggle, onStock,
   onStock: (sku: string, next: number) => void;
   onSaved: (save: DepoSave) => void;
   onRenamed: (key: string, name: string, isOverride: boolean) => void;
+  onOpen: (sku: string) => void;
 }) {
   const only = group.items[0];
   const td = 'border-b border-line-soft px-3';
@@ -1464,18 +1959,20 @@ function GroupRows({ group, fam, open, showShopify, showEbay, onToggle, onStock,
                 display={displayName(group.name)}
                 isOverride={group.nameIsOverride}
                 onSaved={onRenamed}
+                onOpen={family ? undefined : () => onOpen(only.sku)}
               />
               <p className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-ink-2">
                 {family ? (
                   <>
                     <span>{partial ? `${group.items.length} of ${fam.size} variations` : `${fam.size} variations`}</span>
+                    <FamilyBoxes items={group.items} />
                     {fam.out > 0 && <Chip tone="out">{fam.out} out</Chip>}
                     {fam.low > 0 && <Chip tone="low">{fam.low} low</Chip>}
                   </>
                 ) : (
                   <>
-                    <span className="code">{only.sku}</span>
-                    {only.fba_inbound > 0 && <InTransit units={only.fba_inbound} />}
+                    <SkuLink sku={only.sku} onOpen={onOpen} />
+                    <BoxBadge box={only.box_no} />
                   </>
                 )}
               </p>
@@ -1483,7 +1980,9 @@ function GroupRows({ group, fam, open, showShopify, showEbay, onToggle, onStock,
           </div>
         </td>
 
-        <td className={`${td} text-right`}><Num value={group.fba} /></td>
+        <td className={`${td} text-right`}>
+          <FbaFigure b={sumBreakdown(group.items)}><Num value={group.fba} /></FbaFigure>
+        </td>
         <td className={`${td} depo-band pr-4 text-right`}>
           {family
             ? <DepoSum value={group.shop} />
@@ -1495,7 +1994,7 @@ function GroupRows({ group, fam, open, showShopify, showEbay, onToggle, onStock,
             <EbayQty value={group.ebay} listings={group.ebayDuplicates > 0 ? 2 : 1} />
           </td>
         )}
-        <td className={`${td} text-right`}><TotalCell total={group.total} strong /></td>
+        <td className={`${td} text-right`}><TotalCell total={group.total} threshold={group.threshold} strong /></td>
         <td className={`${td} pr-4`}><StatusPill status={group.status} /></td>
       </tr>
 
@@ -1508,15 +2007,23 @@ function GroupRows({ group, fam, open, showShopify, showEbay, onToggle, onStock,
               {/* Tree rule tying each variation to its product row. */}
               <span aria-hidden className={`absolute left-[29px] top-0 w-px bg-line ${last ? 'h-1/2' : 'h-full'}`} />
               <span aria-hidden className="absolute left-[29px] top-1/2 h-px w-3 bg-line" />
-              <p className="truncate text-sm font-medium text-ink">
+              {/* The SKU below is the keyboard route to the same details. */}
+              <button
+                type="button"
+                tabIndex={-1}
+                onClick={() => onOpen(item.sku)}
+                className="block max-w-full truncate text-left text-sm font-medium text-ink transition-colors hover:text-kraft"
+              >
                 {item.variant_label || <span className="italic text-ink-3">Unlabelled</span>}
-              </p>
+              </button>
               <p className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-ink-2">
-                <span className="code">{item.sku}</span>
-                {item.fba_inbound > 0 && <InTransit units={item.fba_inbound} />}
+                <SkuLink sku={item.sku} onOpen={onOpen} />
+                <BoxBadge box={item.box_no} />
               </p>
             </td>
-            <td className={`${td} text-right`}><Num value={item.fba_quantity || 0} /></td>
+            <td className={`${td} text-right`}>
+              <FbaFigure b={sumBreakdown([item])}><Num value={item.fba_quantity || 0} /></FbaFigure>
+            </td>
             <td className={`${td} depo-band pr-4 text-right`}>
               <StockAdjuster
                 sku={item.sku}
@@ -1532,8 +2039,8 @@ function GroupRows({ group, fam, open, showShopify, showEbay, onToggle, onStock,
                 <EbayQty value={item.ebay_quantity || 0} listings={item.ebay_listing_count || 0} />
               </td>
             )}
-            <td className={`${td} text-right`}><TotalCell total={total} /></td>
-            <td className={`${td} pr-4`}><StatusPill status={statusOf(total)} /></td>
+            <td className={`${td} text-right`}><TotalCell total={total} threshold={thresholdOf(item)} /></td>
+            <td className={`${td} pr-4`}><StatusPill status={itemStatus(item)} /></td>
           </tr>
         );
       })}
@@ -1549,14 +2056,6 @@ function Chip({ tone, children }: { tone: 'out' | 'low'; children: React.ReactNo
   );
 }
 
-function InTransit({ units }: { units: number }) {
-  return (
-    <span className="font-semibold text-transfer" title="Units in transit to an Amazon fulfilment centre">
-      ↗ {count(units)} in transit to FBA
-    </span>
-  );
-}
-
 /**
  * The per-channel stock figures, laid out for a narrow screen.
  *
@@ -1565,16 +2064,17 @@ function InTransit({ units }: { units: number }) {
  * rotating the phone. Each figure gets its own labelled cell here, sized to
  * stay on one line in iPhone portrait even with four channels shown.
  */
-function MetricStrip({ fba, shop, shopify, ebay, showShopify, showEbay }: {
+function MetricStrip({ fba, inbound, shop, shopify, ebay, showShopify, showEbay }: {
   fba: number;
+  inbound: number;
   shop: number;
   shopify: number;
   ebay: number;
   showShopify: boolean;
   showEbay: boolean;
 }) {
-  const cells: Array<{ label: string; value: number; depo?: boolean }> = [
-    { label: 'FBA', value: fba },
+  const cells: Array<{ label: string; value: number; depo?: boolean; note?: string }> = [
+    { label: 'FBA', value: fba, note: inbound > 0 ? `${count(inbound)} in` : undefined },
     { label: 'DEPO', value: shop, depo: true },
   ];
   if (showShopify) cells.push({ label: 'Shopify', value: shopify });
@@ -1587,7 +2087,10 @@ function MetricStrip({ fba, shop, shopify, ebay, showShopify, showEbay }: {
     >
       {cells.map(cell => (
         <div key={cell.label} className={`min-w-0 px-1 py-2 text-center ${cell.depo ? 'depo-band' : ''}`}>
-          <p className={`truncate text-[11px] font-semibold ${cell.depo ? 'text-kraft' : 'text-ink-3'}`}>{cell.label}</p>
+          <p className={`truncate text-[11px] font-semibold ${cell.depo ? 'text-kraft' : 'text-ink-3'}`}>
+            {cell.label}
+            {cell.note && <span className="ml-1 font-semibold text-transfer" title="Of which on its way to Amazon">{cell.note}</span>}
+          </p>
           <p className={`truncate text-sm font-semibold ${cell.value === 0 ? ZERO : 'text-ink'}`}>
             {count(cell.value)}
           </p>
@@ -1597,7 +2100,7 @@ function MetricStrip({ fba, shop, shopify, ebay, showShopify, showEbay }: {
   );
 }
 
-function MobileCard({ group, fam, open, showShopify, showEbay, onToggle, onStock, onSaved }: {
+function MobileCard({ group, fam, open, showShopify, showEbay, onToggle, onStock, onSaved, onOpen }: {
   group: ProductGroup;
   fam: FamilyStats;
   open: boolean;
@@ -1606,15 +2109,18 @@ function MobileCard({ group, fam, open, showShopify, showEbay, onToggle, onStock
   onToggle: (key: string) => void;
   onStock: (sku: string, next: number) => void;
   onSaved: (save: DepoSave) => void;
+  onOpen: (sku: string) => void;
 }) {
   const only = group.items[0];
   const family = fam.size > 1;
   const name = displayName(group.name);
   return (
     <div className="overflow-hidden rounded-lg border border-line bg-surface">
+      {/* A family's header opens its variations; a single product's opens its details. */}
       <button
-        onClick={() => family && onToggle(group.key)}
+        onClick={() => (family ? onToggle(group.key) : onOpen(only.sku))}
         aria-expanded={family ? open : undefined}
+        aria-haspopup={family ? undefined : 'dialog'}
         className="flex w-full items-start justify-between gap-3 p-3.5 text-left"
       >
         <div className="flex min-w-0 flex-1 gap-2">
@@ -1625,19 +2131,21 @@ function MobileCard({ group, fam, open, showShopify, showEbay, onToggle, onStock
               {family
                 ? <span>{group.items.length < fam.size ? `${group.items.length} of ${fam.size}` : fam.size} variations</span>
                 : <span className="code">{only.sku}</span>}
+              {family ? <FamilyBoxes items={group.items} /> : <BoxBadge box={only.box_no} />}
               {fam.out > 0 && family && <Chip tone="out">{fam.out} out</Chip>}
               {fam.low > 0 && family && <Chip tone="low">{fam.low} low</Chip>}
             </p>
           </div>
         </div>
         <div className="shrink-0 text-right">
-          <p className="type-wide text-xl font-semibold leading-none"><TotalCell total={group.total} strong /></p>
+          <p className="type-wide text-xl font-semibold leading-none"><TotalCell total={group.total} threshold={group.threshold} strong /></p>
           <div className="mt-1.5"><StatusPill status={group.status} /></div>
         </div>
       </button>
 
       <MetricStrip
         fba={group.fba}
+        inbound={group.items.reduce((n, i) => n + (i.fba_inbound || 0), 0)}
         shop={group.shop}
         shopify={group.shopify}
         ebay={group.ebay}
@@ -1657,17 +2165,23 @@ function MobileCard({ group, fam, open, showShopify, showEbay, onToggle, onStock
             return (
               <div key={item.sku} className="px-3.5 py-3">
                 <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
+                  <button type="button" onClick={() => onOpen(item.sku)} aria-haspopup="dialog" className="min-w-0 text-left">
                     <p className="truncate text-sm font-medium text-ink">{item.variant_label || item.sku}</p>
-                    <p className="code truncate text-xs text-ink-2">{item.sku}</p>
-                  </div>
+                    <p className="flex items-center gap-2 text-xs text-ink-2">
+                      <span className="code truncate">{item.sku}</span>
+                      <BoxBadge box={item.box_no} />
+                    </p>
+                  </button>
                   <div className="shrink-0 text-right">
-                    <p className="text-sm"><TotalCell total={total} strong /></p>
-                    <StatusPill status={statusOf(total)} />
+                    <p className="text-sm"><TotalCell total={total} threshold={thresholdOf(item)} strong /></p>
+                    <StatusPill status={itemStatus(item)} />
                   </div>
                 </div>
                 <p className="mt-2 flex gap-3 text-xs text-ink-2">
-                  <span>FBA <MobileFig value={item.fba_quantity || 0} /></span>
+                  <span>
+                    FBA <MobileFig value={item.fba_quantity || 0} />
+                    {item.fba_inbound > 0 && <span className="ml-1 font-semibold text-transfer">{count(item.fba_inbound)} in</span>}
+                  </span>
                   {showShopify && <span>Shopify <MobileFig value={item.shopify_quantity || 0} /></span>}
                   {showEbay && <span>eBay <MobileFig value={item.ebay_quantity || 0} /></span>}
                 </p>

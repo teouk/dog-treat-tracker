@@ -1,7 +1,7 @@
 'use client';
 import { Fragment, useId } from 'react';
 import Menu, { type MenuItem } from '@/components/Menu';
-import { IconAlert, IconChevronDown, IconExternal, IconPallet, IconRefresh, Spinner } from '@/components/Icons';
+import { IconAlert, IconChevronDown, IconClipboardCheck, IconExternal, IconPallet, IconRefresh, Spinner } from '@/components/Icons';
 import { formatExact, formatShort } from '@/lib/format';
 
 export type ChannelPill = {
@@ -149,12 +149,13 @@ function Pill({ c, now }: { c: ChannelPill; now: number }) {
  * all up to date, the individual syncs behind its menu, and Receive delivery.
  * Filters live in the bar below; nothing here changes what the table shows.
  */
-export default function OpsBar({ channels, now, syncAll, menuItems, onReceive }: {
+export default function OpsBar({ channels, now, syncAll, menuItems, onReceive, countMode }: {
   channels: ChannelPill[];
   now: number;
   syncAll: SyncAllState;
   menuItems: MenuItem[];
   onReceive: () => void;
+  countMode: { on: boolean; onToggle: () => void };
 }) {
   const r = syncAll.running;
   const quiet =
@@ -183,9 +184,10 @@ export default function OpsBar({ channels, now, syncAll, menuItems, onReceive }:
             disabled={syncAll.disabled}
             title={syncAll.title}
             aria-label={r ? `Syncing ${r.label}, step ${r.step} of ${r.total}` : undefined}
-            className={`${quiet} inline-flex h-11 min-w-[8.5rem] flex-1 items-center justify-center gap-2 rounded-l-lg px-3.5 sm:flex-none`}
+            className={`${quiet} inline-flex h-11 min-w-0 flex-1 items-center justify-center gap-2 whitespace-nowrap rounded-l-lg px-3 sm:min-w-[8.5rem] sm:flex-none sm:px-3.5`}
           >
-            {r ? <Spinner size={14} className="text-kraft" /> : <IconRefresh size={16} />}
+            {/* The icon gives way on a phone, where the Count toggle shares the row. */}
+            {r ? <Spinner size={14} className="text-kraft" /> : <IconRefresh size={16} className="hidden sm:block" />}
             {r ? (
               <span className="whitespace-nowrap">
                 {r.label} <span className="font-medium text-ink-3">{r.step}/{r.total}</span>
@@ -203,6 +205,20 @@ export default function OpsBar({ channels, now, syncAll, menuItems, onReceive }:
             <IconChevronDown size={16} />
           </Menu>
         </div>
+
+        <button
+          onClick={countMode.onToggle}
+          aria-pressed={countMode.on}
+          aria-label={countMode.on ? 'Leave Count mode' : 'Count mode'}
+          title={countMode.on ? 'Leave Count mode' : 'Count DEPO box by box, confirming each figure with Enter'}
+          className={`${quiet} inline-flex h-11 w-11 shrink-0 items-center justify-center gap-2 rounded-lg xl:w-auto xl:px-3.5 ${
+            countMode.on ? '!border-kraft bg-[color-mix(in_oklab,var(--kraft)_12%,var(--surface))]' : ''
+          }`}
+        >
+          <IconClipboardCheck size={17} className={countMode.on ? 'text-kraft' : 'text-ink-2'} />
+          {/* Icon only until there is room, so the status pills stay on one line. */}
+          <span className="hidden xl:inline">Count</span>
+        </button>
 
         <button
           onClick={onReceive}

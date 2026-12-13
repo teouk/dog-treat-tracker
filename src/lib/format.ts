@@ -91,3 +91,11 @@ export function actorName(by: string | null | undefined) {
   const first = local.split(/[._-]/)[0] || local;
   return first.charAt(0).toUpperCase() + first.slice(1);
 }
+
+const GBP_WHOLE = new Intl.NumberFormat('en-GB', { style: 'currency', currency: 'GBP', maximumFractionDigits: 0 });
+const GBP_PENCE = new Intl.NumberFormat('en-GB', { style: 'currency', currency: 'GBP', minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+/** Pounds: whole pounds for totals (£12,345), pence for a unit cost (£2.45). */
+export function gbp(n: number, pence = false) {
+  return (pence ? GBP_PENCE : GBP_WHOLE).format(n);
+}

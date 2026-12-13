@@ -237,6 +237,26 @@ legacy upload. The database is unaffected either way.
   It returns the planned changes without writing.
 - **Offline checks:** `npm run verify:sheets`
 
+### Box No and unit cost imports
+
+Box No, unit cost and the low stock alert are per-SKU settings, edited in a
+SKU's details drawer. Saving them never writes to the sheet or to History. Two
+commands fill them in bulk. Both report what they would change and write
+nothing unless given `--apply`, and both fill only empty values unless given
+`--force`:
+
+- `npm run sheets:import-meta [-- --apply] [--force]` reads Box No from the
+  bridge tab's Box No column, which it finds by its header in A–F. It matches
+  rows with the stock sync's own matcher (pinned row, SKU, alias, FNSKU). It
+  only reads the sheet. Needs the `GOOGLE_SHEETS_*` settings.
+- `npm run workbook:import-costs [-- --apply] [--force]` reads unit cost per
+  pack from `Paket_Fiyatı` in the master workbook (`WORKBOOK_DRIVER`), skipping
+  blank or zero prices. `-- --csv costs.csv` takes `sku,unit_cost` lines
+  instead.
+
+Even a dry run adds the new columns if the database doesn't have them yet.
+That is the same idempotent step every deploy runs, and it changes no data.
+
 ### Files
 
 - `src/lib/sheets/`: config, auth (RS256 JWT via `node:crypto`; no
@@ -246,3 +266,4 @@ legacy upload. The database is unaffected either way.
   their routes and the daily cron
 - `src/app/api/sheets/{sync,status}`, `src/app/api/cron/daily`
 - `scripts/verify-sheets-sync.ts`, `scripts/sheets-dry-run.ts`, `scripts/sheets-aliases.ts`
+- `src/lib/import-meta.ts`, `scripts/sheets-import-meta.ts`, `scripts/workbook-import-costs.ts`

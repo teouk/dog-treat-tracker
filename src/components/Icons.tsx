@@ -124,3 +124,9 @@ export function Spinner({ size = 14, className = '' }: { size?: number; classNam
     </svg>
   );
 }
+export const IconCopy = (p: P) => (
+  <Base {...p}><rect x="8.5" y="8.5" width="11" height="11" rx="2" /><path d="M15.5 8.5V6a1.5 1.5 0 0 0-1.5-1.5H6A1.5 1.5 0 0 0 4.5 6v8A1.5 1.5 0 0 0 6 15.5h2.5" /></Base>
+);
+export const IconClipboardCheck = (p: P) => (
+  <Base {...p}><rect x="5" y="4.5" width="14" height="16" rx="2" /><path d="M9 4.5V3.5h6v1" /><path d="m9 13 2 2 4-4.5" /></Base>
+);

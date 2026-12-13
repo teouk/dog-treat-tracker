@@ -157,6 +157,15 @@
   animation: spin-slow 0.9s linear infinite;
 }
 
+/* The SKU details slide-over: in from the right edge it is pinned to. */
+@keyframes drawer-in {
+  from { opacity: 0; transform: translateX(28px); }
+  to { opacity: 1; transform: none; }
+}
+.drawer-in[open] {
+  animation: drawer-in 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
 @keyframes toast-in {
   from { opacity: 0; transform: translateY(8px); }
   to { opacity: 1; transform: none; }

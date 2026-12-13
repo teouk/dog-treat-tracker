@@ -14,6 +14,13 @@ type Props = {
   onSaved?: (save: DepoSave) => void;
   /** Full-width control with large touch targets, for the mobile card layout. */
   block?: boolean;
+  /** Oversized but not full width, for Count mode's table. */
+  large?: boolean;
+  /**
+   * The figure has been checked: Enter on it without a change, or a save.
+   * Count mode marks the SKU verified on this.
+   */
+  onConfirm?: (sku: string) => void;
   /** Read out with the input, e.g. "Bully sticks 15 cm". */
   label?: string;
 };
@@ -38,7 +45,8 @@ const clamp = (n: number) => Math.min(DEPO_MAX, Math.max(0, n));
  * shelf — so two people counting the same SKU at once is last-writer-wins. A
  * change is applied by the database to whatever it holds at that moment.
  */
-export default function StockAdjuster({ sku, value, onChange, onSaved, block = false, label }: Props) {
+export default function StockAdjuster({ sku, value, onChange, onSaved, onConfirm, block = false, large = false, label }: Props) {
+  const big = block || large;
   const [draft, setDraft] = useState(String(value));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -125,6 +133,7 @@ export default function StockAdjuster({ sku, value, onChange, onSaved, block = f
       setDraft(String(after));
       flashSaved();
       if (applied !== 0) onSaved?.({ sku, before: after - applied, after });
+      onConfirm?.(sku);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Update failed');
     } finally {
@@ -159,7 +168,9 @@ export default function StockAdjuster({ sku, value, onChange, onSaved, block = f
       } else if (!edited || valid) {
         // Nothing to save ("+0", "-5" on an empty shelf): tidy up and move on.
         // An entry that cannot be read keeps focus so it can be corrected.
+        // Either way the figure stands as it is, which is what a count confirms.
         if (edited) revert();
+        onConfirm?.(sku);
         moveFocus(e.shiftKey ? -1 : 1);
       }
     } else if (e.key === 'Escape') {
@@ -177,7 +188,7 @@ export default function StockAdjuster({ sku, value, onChange, onSaved, block = f
 
   const stepBtn =
     'grid shrink-0 place-items-center text-ink-2 transition-colors hover:bg-[color-mix(in_oklab,var(--kraft)_14%,transparent)] hover:text-ink disabled:opacity-40 ' +
-    (block ? 'h-11 w-12' : 'h-[30px] w-7');
+    (block ? 'h-11 w-12' : large ? 'h-11 w-11' : 'h-[30px] w-7');
 
   const describedBy = `depo-${sku}-state`;
   const name = label || sku;
@@ -207,7 +218,7 @@ export default function StockAdjuster({ sku, value, onChange, onSaved, block = f
             className={stepBtn}
             aria-label={`Decrease DEPO stock for ${name}`}
           >
-            <IconMinus size={block ? 18 : 14} />
+            <IconMinus size={big ? 18 : 14} />
           </button>
           <input
             ref={inputRef}
@@ -229,7 +240,7 @@ export default function StockAdjuster({ sku, value, onChange, onSaved, block = f
             onChange={e => setDraftValue(sanitizeDepoInput(e.target.value))}
             onKeyDown={onKeyDown}
             className={`min-w-0 bg-transparent text-center font-semibold text-ink outline-none read-only:opacity-60 ${
-              block ? 'h-11 flex-1 text-lg' : 'h-[30px] w-12 text-sm'
+              block ? 'h-11 flex-1 text-lg' : large ? 'h-11 w-20 text-xl' : 'h-[30px] w-12 text-sm'
             }`}
           />
           <button
@@ -241,7 +252,7 @@ export default function StockAdjuster({ sku, value, onChange, onSaved, block = f
             className={stepBtn}
             aria-label={`Increase DEPO stock for ${name}`}
           >
-            <IconPlus size={block ? 18 : 14} />
+            <IconPlus size={big ? 18 : 14} />
           </button>
         </div>
 
@@ -250,7 +261,7 @@ export default function StockAdjuster({ sku, value, onChange, onSaved, block = f
           is the save button and shows what was not typed: "+50" previews the
           resulting count, "120" previews the change. Then a spinner, then a tick.
         */}
-        <div className={`flex shrink-0 items-center ${block ? 'w-[92px]' : 'w-[64px]'}`}>
+        <div className={`flex shrink-0 items-center ${big ? 'w-[92px]' : 'w-[64px]'}`}>
           {busy ? (
             <span className="flex w-full items-center justify-center text-kraft"><Spinner /></span>
           ) : changes ? (
@@ -259,7 +270,7 @@ export default function StockAdjuster({ sku, value, onChange, onSaved, block = f
               onMouseDown={e => e.preventDefault()}
               onClick={commit}
               className={`flex w-full items-center justify-center gap-1 whitespace-nowrap rounded-md bg-kraft px-1 font-semibold text-kraft-ink transition-colors hover:bg-kraft-strong ${
-                block ? 'h-11 text-sm' : 'h-[30px] text-xs'
+                big ? 'h-11 text-sm' : 'h-[30px] text-xs'
               }`}
               aria-label={`Save DEPO stock ${target} for ${name}, was ${value}`}
               title={relative ? `Save: ${count(value)} ${delta > 0 ? '+' : '−'} ${count(Math.abs(delta))} = ${count(target)} (Enter)` : 'Save (Enter)'}
@@ -271,7 +282,7 @@ export default function StockAdjuster({ sku, value, onChange, onSaved, block = f
                 </>
               ) : (
                 <>
-                  <IconCheck size={block ? 16 : 13} />
+                  <IconCheck size={big ? 16 : 13} />
                   {delta > 0 ? `+${count(delta)}` : `−${count(Math.abs(delta))}`}
                 </>
               )}
