@@ -64,7 +64,7 @@ export type SheetSyncOutcome =
 // Reading
 // --------------------------------------------------------------------------
 
-async function loadInventory(): Promise<InventoryRecord[]> {
+export async function loadInventory(): Promise<InventoryRecord[]> {
   const sql = getDb();
   return (await sql`
     SELECT
@@ -78,7 +78,7 @@ async function loadInventory(): Promise<InventoryRecord[]> {
   `) as InventoryRecord[];
 }
 
-async function loadAliases(): Promise<SkuAlias[]> {
+export async function loadAliases(): Promise<SkuAlias[]> {
   const sql = getDb();
   return (await sql`SELECT sheet_sku, app_sku, target_row FROM sheet_sku_aliases`) as SkuAlias[];
 }

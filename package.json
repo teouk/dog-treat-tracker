@@ -18,7 +18,9 @@
     "workbook:import-catalogue": "tsx scripts/import-catalogue-from-workbook.ts",
     "verify:sheets": "tsx scripts/verify-sheets-sync.ts",
     "sheets:dry-run": "tsx scripts/sheets-dry-run.ts",
-    "sheets:aliases": "tsx scripts/sheets-aliases.ts"
+    "sheets:aliases": "tsx scripts/sheets-aliases.ts",
+    "sheets:import-meta": "tsx scripts/sheets-import-meta.ts",
+    "workbook:import-costs": "tsx scripts/workbook-import-costs.ts"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.1.0",
