@@ -29,7 +29,9 @@ function runTitle(r: RunRow) {
     ? r.kind === 'full'
       ? 'Full Amazon refresh'
       : r.triggered_by === 'cron' ? 'Nightly Amazon stock sync' : 'Amazon stock sync'
-    : r.channel === 'shopify' ? 'Shopify stock sync' : 'eBay stock sync';
+    : r.triggered_by === 'cron'
+      ? r.channel === 'shopify' ? 'Nightly Shopify stock sync' : 'Nightly eBay stock sync'
+      : r.channel === 'shopify' ? 'Shopify stock sync' : 'eBay stock sync';
   return r.ok ? base : `${base} failed`;
 }
 

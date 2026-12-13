@@ -965,7 +965,7 @@ export default function InventoryDashboard() {
   const tiles: Array<{ key: StatusFilter; value: number; label: string; sub: string; text: string; bar: string }> = [
     {
       key: 'all', value: stats.skus, label: 'All SKUs',
-      sub: hidingOut && stats.out > 0 ? `${count(stats.out)} out hidden` : plural(stats.products, 'product'),
+      sub: plural(stats.products, 'product'),
       text: 'text-ink', bar: 'bg-kraft',
     },
     { key: 'in', value: stats.inStock, label: 'In stock', sub: `Over ${LOW_STOCK_THRESHOLD} units`, text: 'text-ok', bar: 'bg-ok' },
@@ -1170,13 +1170,8 @@ export default function InventoryDashboard() {
           <p aria-live="polite">
             {fetching ? 'Loading inventory…' : (
               <>
+                {/* How many are hidden is shown once, on the Hide out of stock pill. */}
                 Showing {plural(groups.length, 'product')} · {plural(skuCount, 'SKU')}
-                {hidingOut && stats.out > 0 && (
-                  <>
-                    {' · '}{count(stats.out)} out of stock hidden{' '}
-                    <button onClick={() => setHideOut(false)} className="font-semibold text-kraft hover:underline">Show</button>
-                  </>
-                )}
                 {outMatches > 0 && <> · includes {count(outMatches)} out of stock</>}
                 {filtering && (
                   <button onClick={clearFilters} className="ml-3 font-semibold text-kraft hover:underline">

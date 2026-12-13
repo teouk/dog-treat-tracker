@@ -76,7 +76,7 @@ stronger match wins (pin > SKU > alias > FNSKU). On a tie, neither is written.
 | Receive delivery (`POST /api/receipts`) | Received SKUs queued → same flush |
 | Amazon stock / Amazon full / Shopify / eBay sync buttons | One full sync after the channel sync finishes |
 | **Sync all** in the app | Amazon stock → Shopify → eBay, each called with `?sheet=skip` so none schedules its own sheet sync, then **exactly one** full sheet sync, awaited |
-| 08:00 UTC cron (`/api/cron/daily`) | Amazon stock → Shopify → **exactly one** full sheet sync, awaited |
+| 08:00 UTC cron (`/api/cron/daily`) | Amazon stock → Shopify → eBay (skipped when not connected) → **exactly one** full sheet sync, awaited |
 | **Sync Google Sheet** (Sync all menu) | Full sync, awaited, with a summary |
 
 Rate limits: each cycle is 1 read and at most 1 write (plus the audit on full

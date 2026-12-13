@@ -32,7 +32,19 @@ export type SyncAllState = {
   title: string;
 };
 
-const TONE_TEXT = { ok: 'text-ink-2', warn: 'font-medium text-low', error: 'font-medium text-out' } as const;
+const TONE_TEXT = {
+  ok: 'text-ink-2',
+  stale: 'text-[color-mix(in_oklab,var(--low)_75%,var(--ink-3))]',
+  warn: 'font-medium text-low',
+  error: 'font-medium text-out',
+} as const;
+
+/**
+ * A sync older than this is stale. The nightly job runs every 24 hours, so a
+ * figure that survives past 26 hours means a run was missed — still worth a
+ * look, though not the red of a failure.
+ */
+export const STALE_AFTER_MS = 26 * 3_600_000;
 
 function Pill({ c, now }: { c: ChannelPill; now: number }) {
   const tipId = useId();
@@ -51,16 +63,19 @@ function Pill({ c, now }: { c: ChannelPill; now: number }) {
     );
   }
 
-  const tone = c.busy || c.queued ? 'ok' : c.issue?.tone ?? 'ok';
+  const stale = !c.busy && !c.queued && !c.issue && !!c.lastSync && now - c.lastSync.getTime() > STALE_AFTER_MS;
+  const tone = c.busy || c.queued ? 'ok' : c.issue?.tone ?? (stale ? 'stale' : 'ok');
   const dot = c.busy
     ? <Spinner size={10} className="text-kraft" />
     : c.queued
       ? <span className="h-2 w-2 rounded-full border border-kraft" />
       : c.issue
         ? <span className={`h-2 w-2 rounded-full ${c.issue.tone === 'error' ? 'bg-out' : 'bg-low'}`} />
-        : c.lastSync
-          ? <span className="h-2 w-2 rounded-full bg-ok" />
-          : <span className="h-2 w-2 rounded-full bg-low" />;
+        : stale
+          ? <span className="h-2 w-2 rounded-full bg-low opacity-70" />
+          : c.lastSync
+            ? <span className="h-2 w-2 rounded-full bg-ok" />
+            : <span className="h-2 w-2 rounded-full bg-low" />;
 
   const text = c.busy
     ? 'Syncing…'
@@ -114,9 +129,11 @@ function Pill({ c, now }: { c: ChannelPill; now: number }) {
             ? 'Syncing now…'
             : c.queued
               ? 'Waiting its turn in Sync all.'
-              : c.lastSync
-                ? <>Last synced {formatExact(c.lastSync)}</>
-                : 'Never synced.'}
+              : stale
+                ? <span className="font-medium text-low">Stale — last synced {formatExact(c.lastSync!)}</span>
+                : c.lastSync
+                  ? <>Last synced {formatExact(c.lastSync)}</>
+                  : 'Never synced.'}
         </p>
         {c.issue && (
           <p className={c.issue.tone === 'error' ? 'font-medium text-out' : 'font-medium text-low'}>{c.issue.detail}</p>
