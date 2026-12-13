@@ -13,6 +13,12 @@ type Raw = {
   ebay_quantity: number;
   ebay_listing_count: number;
   fba_inbound: number;
+  fba_fulfillable: number;
+  fba_reserved: number;
+  fba_unfulfillable: number;
+  box_no: string | null;
+  unit_cost: number | null;
+  low_stock_threshold: number | null;
   on_amazon: boolean;
   on_shopify: boolean;
   on_ebay: boolean;
@@ -43,6 +49,12 @@ export async function GET() {
     ebay_quantity: r.ebay_quantity,
     ebay_listing_count: r.ebay_listing_count,
     fba_inbound: r.fba_inbound,
+    fba_fulfillable: r.fba_fulfillable,
+    fba_reserved: r.fba_reserved,
+    fba_unfulfillable: r.fba_unfulfillable,
+    box_no: r.box_no,
+    unit_cost: r.unit_cost,
+    low_stock_threshold: r.low_stock_threshold,
     on_amazon: r.on_amazon,
     on_shopify: r.on_shopify,
     on_ebay: r.on_ebay,

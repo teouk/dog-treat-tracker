@@ -7,8 +7,21 @@ export type InventoryItem = {
   ebay_quantity: number;
   /** Number of eBay listings carrying this SKU; above 1 the quantity is a sum. */
   ebay_listing_count: number;
-  /** Units already on their way to an Amazon fulfilment centre. */
+  /**
+   * Units on their way to an Amazon fulfilment centre. Already counted in
+   * `fba_quantity` (Amazon's totalQuantity), never added on top of it.
+   */
   fba_inbound: number;
+  /** The rest of Amazon's breakdown of `fba_quantity`. */
+  fba_fulfillable: number;
+  fba_reserved: number;
+  fba_unfulfillable: number;
+  /** Shelf box, e.g. "Y33" or "162". */
+  box_no: string | null;
+  /** GBP per pack, the master workbook's Paket_Fiyatı. */
+  unit_cost: number | null;
+  /** Alert level for this SKU; null means LOW_STOCK_THRESHOLD. */
+  low_stock_threshold: number | null;
   on_amazon: boolean;
   on_shopify: boolean;
   on_ebay: boolean;
@@ -25,12 +38,39 @@ export type Channel = 'all' | 'amazon' | 'shopify' | 'ebay';
 export type StatusFilter = 'all' | 'in' | 'low' | 'out';
 export type Status = 'in' | 'low' | 'out';
 
+/** The alert level for a SKU with no threshold of its own. */
 export const LOW_STOCK_THRESHOLD = 10;
 
-export function statusOf(total: number): Status {
+/** Out at zero, low at or below the alert level, in stock above it. */
+export function statusOf(total: number, threshold: number = LOW_STOCK_THRESHOLD): Status {
   if (total <= 0) return 'out';
-  if (total <= LOW_STOCK_THRESHOLD) return 'low';
+  if (total <= threshold) return 'low';
   return 'in';
+}
+
+/** The alert level that applies to a SKU. */
+export function thresholdOf(item: Pick<InventoryItem, 'low_stock_threshold'>): number {
+  return item.low_stock_threshold ?? LOW_STOCK_THRESHOLD;
+}
+
+/** A SKU's status against its own alert level. */
+export function itemStatus(item: InventoryItem): Status {
+  return statusOf(totalStock(item), thresholdOf(item));
+}
+
+/**
+ * Compare shelf boxes the way people read them: numbers by value, then
+ * lettered boxes — 13, 16, 161, Y16, Y33. A SKU with no box sorts last.
+ */
+export function compareBox(a: string | null, b: string | null): number {
+  if (!a || !b) return a ? -1 : b ? 1 : 0;
+  return a.localeCompare(b, 'en', { numeric: true, sensitivity: 'base' });
+}
+
+/** Stock value in GBP: (DEPO + FBA) × unit cost, as GLORIOUS!J113 counts it. */
+export function stockValue(item: InventoryItem): { depo: number; fba: number } {
+  const cost = item.unit_cost ?? 0;
+  return { depo: (item.shop_stock || 0) * cost, fba: (item.fba_quantity || 0) * cost };
 }
 
 /**
@@ -64,6 +104,8 @@ export type ProductGroup = {
   ebayDuplicates: number;
   total: number;
   status: Status;
+  /** The alert level `status` was judged against. */
+  threshold: number;
   /** Variants that are individually low or out, even when the group total looks healthy. */
   lowCount: number;
   outCount: number;
@@ -95,12 +137,15 @@ export function buildGroups(items: InventoryItem[]): ProductGroup[] {
       shopify += item.shopify_quantity || 0;
       ebay += item.ebay_quantity || 0;
       if ((item.ebay_listing_count || 0) > 1) ebayDuplicates++;
-      const s = statusOf(totalStock(item));
+      const s = itemStatus(item);
       if (s === 'out') outCount++;
       else if (s === 'low') lowCount++;
     }
 
     const total = groupItems.reduce((sum, i) => sum + totalStock(i), 0);
+    // A family is judged against the highest alert among its SKUs, which is
+    // the default of 10 until someone sets one.
+    const threshold = Math.max(...groupItems.map(thresholdOf));
     const sorted = groupItems
       .slice()
       .sort((a, b) => (a.variant_label || a.sku).localeCompare(b.variant_label || b.sku, undefined, { numeric: true }));
@@ -111,7 +156,8 @@ export function buildGroups(items: InventoryItem[]): ProductGroup[] {
       nameIsOverride: sorted[0]?.group_name_is_override ?? false,
       items: sorted,
       fba, shop, shopify, ebay, ebayDuplicates, total,
-      status: statusOf(total),
+      status: statusOf(total, threshold),
+      threshold,
       lowCount,
       outCount,
     });

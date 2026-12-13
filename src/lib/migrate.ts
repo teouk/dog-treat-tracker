@@ -268,5 +268,19 @@ export async function ensureSchema(): Promise<void> {
   `;
   await sql`CREATE INDEX IF NOT EXISTS idx_sheet_sync_runs_created ON sheet_sync_runs(created_at DESC)`;
 
+  // --- warehouse and valuation details (Phase 2) ---
+  // Nullable with no default, so adding them is a catalogue-only change.
+  // `box_no` is the shelf box a SKU lives in ("Y33", "162"), as the bridge
+  // sheet's Box No column records it. `unit_cost` is the GBP price per pack,
+  // the master workbook's Paket_Fiyatı, so (DEPO + FBA) × unit_cost matches
+  // GLORIOUS!J113. `low_stock_threshold` overrides the default alert of 10.
+  // None of them is a stock figure, so editing them never queues a sheet write.
+  await sql`ALTER TABLE inventory ADD COLUMN IF NOT EXISTS box_no TEXT`;
+  await sql`ALTER TABLE inventory ADD COLUMN IF NOT EXISTS unit_cost NUMERIC(10,2)`;
+  await sql`ALTER TABLE inventory ADD COLUMN IF NOT EXISTS low_stock_threshold INT`;
+
+  // The SKU detail drawer reads one SKU's sync history.
+  await sql`CREATE INDEX IF NOT EXISTS idx_sync_run_items_sku ON sync_run_items(sku)`;
+
   migrationRan = true;
 }
