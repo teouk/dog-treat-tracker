@@ -13,6 +13,8 @@ export type ChannelPill = {
   connected: boolean;
   installHref?: string;
   lastSync: Date | null;
+  /** The figures are still on their way, so there is no last sync to show yet. */
+  loading?: boolean;
   busy: boolean;
   /** Waiting for its turn in a Sync all run. */
   queued?: boolean;
@@ -85,7 +87,7 @@ function Pill({ c, now }: { c: ChannelPill; now: number }) {
         ? c.issue.short
         : c.lastSync
           ? formatShort(c.lastSync, new Date(now))
-          : 'Never';
+          : c.loading ? '…' : 'Never';
 
   return (
     // Positioned from `sm` up only: on a phone the tooltip spans the whole bar.

@@ -1,5 +1,5 @@
 'use client';
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { createContext, useContext, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { useSession } from 'next-auth/react';
 import Login from '@/components/Login';
 import AppHeader, { PageSpinner } from '@/components/AppHeader';
@@ -16,6 +16,7 @@ import {
 } from '@/components/Icons';
 import Dialog from '@/components/Dialog';
 import SkuDrawer from '@/components/SkuDrawer';
+import UnpricedDialog from '@/components/UnpricedDialog';
 import type { SkuMeta } from '@/lib/sku-meta';
 import {
   type InventoryItem, type Channel, type StatusFilter, type Status, type ProductGroup,
@@ -27,6 +28,7 @@ import FbaFigure, { sumBreakdown } from '@/components/FbaFigure';
 import BoxBadge, { boxesOf } from '@/components/BoxBadge';
 import { displayName } from '@/lib/product-name';
 import { useNow } from '@/lib/use-now';
+import { useWide } from '@/lib/use-wide';
 
 type SortKey = 'priority' | 'box' | 'name-asc' | 'name-desc' | 'stock-asc' | 'stock-desc';
 
@@ -177,8 +179,10 @@ function Num({ value }: { value: number }) {
 export default function InventoryDashboard() {
   const { status: authStatus } = useSession();
   const now = useNow();
+  const wide = useWide();
   const [inventory, setInventory] = useState<InventoryItem[]>([]);
   const [fetching, setFetching] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [amazonLoading, setAmazonLoading] = useState(false);
   const [fullSyncLoading, setFullSyncLoading] = useState(false);
   const [shopifyLoading, setShopifyLoading] = useState(false);
@@ -194,8 +198,10 @@ export default function InventoryDashboard() {
   const [verified, setVerified] = useState<Set<string>>(() => new Set(storedCount().verified));
   // On by default every visit: the page opens on stock that needs action.
   const [hideOut, setHideOut] = useState(true);
-  const [shopifyConnected, setShopifyConnected] = useState(false);
-  const [ebayConnected, setEbayConnected] = useState(false);
+  // Taken as connected until the server says otherwise, so "Connect" never
+  // flashes up on a store that already is.
+  const [shopifyConnected, setShopifyConnected] = useState(true);
+  const [ebayConnected, setEbayConnected] = useState(true);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [showReceive, setShowReceive] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
@@ -211,6 +217,7 @@ export default function InventoryDashboard() {
   const [restockFallback, setRestockFallback] = useState<string | null>(null);
   /** The SKU whose details drawer is open. */
   const [drawerSku, setDrawerSku] = useState<string | null>(null);
+  const [showUnpriced, setShowUnpriced] = useState(false);
 
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const editTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -246,44 +253,63 @@ export default function InventoryDashboard() {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
+  // Starts while the session is still being checked rather than after it. A
+  // signed-out visitor's requests are refused and ignored; signing in flips
+  // this back and loads everything then.
+  const signedOut = authStatus === 'unauthenticated';
   useEffect(() => {
-    if (authStatus !== 'authenticated') return;
+    if (signedOut) return;
     let cancelled = false;
 
-    (async () => {
-      try {
-        const [invRes, shopRes, ebayRes, setRes] = await Promise.all([
-          fetch('/api/inventory'),
-          fetch('/api/shopify/status'),
-          fetch('/api/ebay/status'),
-          fetch('/api/settings'),
-        ]);
-        if (cancelled) return;
-        const inv = await invRes.json();
-        if (Array.isArray(inv)) setInventory(inv);
-        const shop = await shopRes.json().catch(() => ({}));
-        setShopifyConnected(!!shop.connected);
-        const ebay = await ebayRes.json().catch(() => ({}));
-        setEbayConnected(!!ebay.connected);
-        const settings = await setRes.json().catch(() => ({}));
-        if (typeof settings.deductOutboundAmazon === 'boolean') {
-          setDeductAmazon(settings.deductOutboundAmazon);
-        }
-        // Separate from the batch above: the sheet segment is optional and
-        // must never hold up or break the inventory load.
-        void fetchSheetStatus();
-      } finally {
-        if (!cancelled) setFetching(false);
-      }
-    })();
+    // Each on its own: the table shows as soon as the inventory is here, and
+    // no other answer can hold it up or break it.
+    async function load(url: string, apply: (body: unknown) => void) {
+      const res = await fetch(url).catch(() => null);
+      if (res?.status === 401) return;
+      const body = res?.ok ? await res.json().catch(() => null) : null;
+      if (!cancelled) apply(body);
+    }
+
+    void load('/api/inventory', body => {
+      if (Array.isArray(body)) setInventory(body);
+      setLoadFailed(!Array.isArray(body));
+      setFetching(false);
+    });
+    void load('/api/shopify/status', body => {
+      if (body) setShopifyConnected(!!(body as { connected?: boolean }).connected);
+    });
+    void load('/api/ebay/status', body => {
+      if (body) setEbayConnected(!!(body as { connected?: boolean }).connected);
+    });
+    void load('/api/settings', body => {
+      const deduct = (body as { deductOutboundAmazon?: unknown } | null)?.deductOutboundAmazon;
+      if (typeof deduct === 'boolean') setDeductAmazon(deduct);
+    });
+    void load('/api/sheets/status', body => {
+      if (body) setSheetStatus(body as SheetStatus);
+    });
 
     return () => { cancelled = true; };
-  }, [authStatus]);
+  }, [signedOut]);
+
+  /** "Try again" after the inventory did not load. */
+  async function retryLoad() {
+    setFetching(true);
+    try {
+      await fetchInventory();
+    } catch {
+      // Still unreachable; the message stays.
+    } finally {
+      setFetching(false);
+    }
+  }
 
   async function fetchInventory() {
     const res = await fetch('/api/inventory');
     const data = await res.json();
-    if (Array.isArray(data)) setInventory(data);
+    if (!Array.isArray(data)) return;
+    setInventory(data);
+    setLoadFailed(false);
   }
 
   async function fetchSheetStatus() {
@@ -796,10 +822,11 @@ export default function InventoryDashboard() {
    * SKUs with stock but no cost count as nothing and are named as unpriced.
    */
   const valuation = useMemo(() => {
-    let depo = 0, fba = 0, priced = 0, unpriced = 0;
+    let depo = 0, fba = 0, priced = 0;
+    const unpriced: InventoryItem[] = [];
     for (const item of inventory) {
       if (item.unit_cost === null || item.unit_cost === undefined) {
-        if (totalStock(item) > 0) unpriced++;
+        if (totalStock(item) > 0) unpriced.push(item);
         continue;
       }
       priced++;
@@ -807,10 +834,13 @@ export default function InventoryDashboard() {
       depo += v.depo;
       fba += v.fba;
     }
+    // Most stock first: that is where a missing cost hides the most value.
+    unpriced.sort((a, b) => totalStock(b) - totalStock(a) || a.sku.localeCompare(b.sku));
     return { depo, fba, total: depo + fba, priced, unpriced };
   }, [inventory]);
 
-  const query = searchQuery.trim().toLowerCase();
+  // Deferred, so each keystroke appears at once and the list catches up.
+  const query = useDeferredValue(searchQuery).trim().toLowerCase();
   const searching = query !== '';
   /** A search or a status tile: matching variations are shown, so families open. */
   const filtering = searching || statusFilter !== 'all';
@@ -967,6 +997,7 @@ export default function InventoryDashboard() {
       fullName: 'Amazon FBA stock',
       connected: true,
       lastSync: lastSync.amazon,
+      loading: fetching,
       busy: anyAmazonBusy,
       queued: queued('amazon'),
       issue: failed('amazon', 'The last sync')
@@ -986,6 +1017,7 @@ export default function InventoryDashboard() {
       connected: shopifyConnected,
       installHref: '/api/shopify/install',
       lastSync: lastSync.shopify,
+      loading: fetching,
       busy: shopifyLoading,
       queued: queued('shopify'),
       issue: failed('shopify', 'The last sync'),
@@ -997,6 +1029,7 @@ export default function InventoryDashboard() {
       connected: ebayConnected,
       installHref: '/api/ebay/install',
       lastSync: lastSync.ebay,
+      loading: fetching,
       busy: ebayLoading,
       queued: queued('ebay'),
       issue: failed('ebay', 'The last sync'),
@@ -1128,6 +1161,8 @@ export default function InventoryDashboard() {
   const statusLabel = tiles.find(t => t.key === statusFilter)?.label.toLowerCase();
   const empty: { message: string; actions: Array<{ label: string; onClick: () => void }> } | null = fetching
     ? null
+    : loadFailed && inventory.length === 0
+      ? { message: 'The inventory did not load. Check the connection and try again.', actions: [{ label: 'Try again', onClick: () => void retryLoad() }] }
     : allGroups.length === 0
       ? { message: 'No products yet. Run a full Amazon refresh or a Shopify sync to import the catalogue.', actions: [] }
       : otherStatusMatches > 0
@@ -1233,7 +1268,7 @@ export default function InventoryDashboard() {
               );
             })}
           </div>
-          <StockValueTile value={valuation} loading={fetching} />
+          <StockValueTile value={valuation} loading={fetching} onShowUnpriced={() => setShowUnpriced(true)} />
           </div>
 
           <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -1371,6 +1406,7 @@ export default function InventoryDashboard() {
 
         {countMode && (
           <CountTable
+            wide={wide}
             items={countItems}
             byBox={sort === 'box'}
             verified={verified}
@@ -1385,60 +1421,62 @@ export default function InventoryDashboard() {
         )}
 
         {/* Desktop table */}
-        <div className={`hidden overflow-clip rounded-lg border border-line bg-surface ${countMode ? '' : 'md:block'}`}>
-          <table className="w-full border-separate border-spacing-0">
-            <thead>
-              <tr className="text-left">
-                <th className={`${thBase} pl-4`}>
-                  <SortHeader label="Product" caption="Name, SKU and box" active={sort.startsWith('name')} dir={sort === 'name-desc' ? 'desc' : 'asc'} onClick={() => sortBy('name')} />
-                </th>
-                <th className={`${thBase} w-[124px] text-right`}><ColHead label="FBA" caption="from Amazon" /></th>
-                <th className={`${thBase} depo-band w-[200px] !border-b-2 !border-b-kraft pr-4 text-right`}>
-                  <span className="flex items-center justify-end gap-1.5 text-[13px] font-semibold text-kraft">
-                    <IconPencil size={13} /> DEPO
-                  </span>
-                  <span className="block text-[11.5px] text-ink-3">warehouse, editable</span>
-                </th>
-                {showShopify && <th className={`${thBase} w-[96px] text-right`}><ColHead label="Shopify" caption="from Shopify" /></th>}
-                {showEbay && <th className={`${thBase} w-[88px] text-right`}><ColHead label="eBay" caption="from eBay" /></th>}
-                <th className={`${thBase} w-[104px] text-right`}>
-                  <SortHeader label="Total" caption="FBA + DEPO" align="right" active={sort.startsWith('stock')} dir={sort === 'stock-desc' ? 'desc' : 'asc'} onClick={() => sortBy('stock')} />
-                </th>
-                <th className={`${thBase} w-[112px] pr-4`}>
-                  <SortHeader label="Status" caption="low first" active={sort === 'priority'} dir="asc" onClick={() => chooseSort('priority')} />
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              {groups.map(group => (
-                <GroupRows
-                  key={group.key}
-                  group={group}
-                  fam={family.get(group.key) ?? { size: group.items.length, out: group.outCount, low: group.lowCount }}
-                  open={filtering || expanded.has(group.key)}
-                  showShopify={showShopify}
-                  showEbay={showEbay}
-                  onToggle={toggle}
-                  onStock={applyStock}
-                  onSaved={onDepoSaved}
-                  onRenamed={applyGroupName}
-                  onOpen={setDrawerSku}
-                />
-              ))}
-              {groups.length === 0 && (
-                <tr>
-                  <td colSpan={colSpan} className="px-4 py-16 text-center">
-                    {fetching || !empty ? (
-                      <span className="inline-flex items-center gap-2 text-sm text-ink-2"><Spinner /> Loading inventory…</span>
-                    ) : (
-                      <EmptyState {...empty} />
-                    )}
-                  </td>
+        {wide && !countMode && (
+          <div className="overflow-clip rounded-lg border border-line bg-surface">
+            <table className="w-full border-separate border-spacing-0">
+              <thead>
+                <tr className="text-left">
+                  <th className={`${thBase} pl-4`}>
+                    <SortHeader label="Product" caption="Name, SKU and box" active={sort.startsWith('name')} dir={sort === 'name-desc' ? 'desc' : 'asc'} onClick={() => sortBy('name')} />
+                  </th>
+                  <th className={`${thBase} w-[124px] text-right`}><ColHead label="FBA" caption="from Amazon" /></th>
+                  <th className={`${thBase} depo-band w-[200px] !border-b-2 !border-b-kraft pr-4 text-right`}>
+                    <span className="flex items-center justify-end gap-1.5 text-[13px] font-semibold text-kraft">
+                      <IconPencil size={13} /> DEPO
+                    </span>
+                    <span className="block text-[11.5px] text-ink-3">warehouse, editable</span>
+                  </th>
+                  {showShopify && <th className={`${thBase} w-[96px] text-right`}><ColHead label="Shopify" caption="from Shopify" /></th>}
+                  {showEbay && <th className={`${thBase} w-[88px] text-right`}><ColHead label="eBay" caption="from eBay" /></th>}
+                  <th className={`${thBase} w-[104px] text-right`}>
+                    <SortHeader label="Total" caption="FBA + DEPO" align="right" active={sort.startsWith('stock')} dir={sort === 'stock-desc' ? 'desc' : 'asc'} onClick={() => sortBy('stock')} />
+                  </th>
+                  <th className={`${thBase} w-[112px] pr-4`}>
+                    <SortHeader label="Status" caption="low first" active={sort === 'priority'} dir="asc" onClick={() => chooseSort('priority')} />
+                  </th>
                 </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
+              </thead>
+              <tbody>
+                {groups.map(group => (
+                  <GroupRows
+                    key={group.key}
+                    group={group}
+                    fam={family.get(group.key) ?? { size: group.items.length, out: group.outCount, low: group.lowCount }}
+                    open={filtering || expanded.has(group.key)}
+                    showShopify={showShopify}
+                    showEbay={showEbay}
+                    onToggle={toggle}
+                    onStock={applyStock}
+                    onSaved={onDepoSaved}
+                    onRenamed={applyGroupName}
+                    onOpen={setDrawerSku}
+                  />
+                ))}
+                {groups.length === 0 && (
+                  <tr>
+                    <td colSpan={colSpan} className="px-4 py-16 text-center">
+                      {fetching || !empty ? (
+                        <span className="inline-flex items-center gap-2 text-sm text-ink-2"><Spinner /> Loading inventory…</span>
+                      ) : (
+                        <EmptyState {...empty} />
+                      )}
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        )}
 
         {/*
           Mobile: stacked cards rather than a horizontally scrollable table.
@@ -1447,29 +1485,31 @@ export default function InventoryDashboard() {
           which would make the wrapper a scroll container and break the
           sticky header on the desktop table.
         */}
-        <div className={`space-y-2.5 md:hidden ${countMode ? 'hidden' : ''}`}>
-          {groups.map(group => (
-            <MobileCard
-              key={group.key}
-              group={group}
-              fam={family.get(group.key) ?? { size: group.items.length, out: group.outCount, low: group.lowCount }}
-              open={filtering || expanded.has(group.key)}
-              showShopify={showShopify}
-              showEbay={showEbay}
-              onToggle={toggle}
-              onStock={applyStock}
-              onSaved={onDepoSaved}
-              onOpen={setDrawerSku}
-            />
-          ))}
-          {groups.length === 0 && (
-            <div className="py-14 text-center">
-              {fetching || !empty
-                ? <span className="inline-flex items-center gap-2 text-sm text-ink-2"><Spinner /> Loading inventory…</span>
-                : <EmptyState {...empty} />}
-            </div>
-          )}
-        </div>
+        {!wide && !countMode && (
+          <div className="space-y-2.5">
+            {groups.map(group => (
+              <MobileCard
+                key={group.key}
+                group={group}
+                fam={family.get(group.key) ?? { size: group.items.length, out: group.outCount, low: group.lowCount }}
+                open={filtering || expanded.has(group.key)}
+                showShopify={showShopify}
+                showEbay={showEbay}
+                onToggle={toggle}
+                onStock={applyStock}
+                onSaved={onDepoSaved}
+                onOpen={setDrawerSku}
+              />
+            ))}
+            {groups.length === 0 && (
+              <div className="py-14 text-center">
+                {fetching || !empty
+                  ? <span className="inline-flex items-center gap-2 text-sm text-ink-2"><Spinner /> Loading inventory…</span>
+                  : <EmptyState {...empty} />}
+              </div>
+            )}
+          </div>
+        )}
       </main>
 
       <Toast
@@ -1489,6 +1529,13 @@ export default function InventoryDashboard() {
           { key: 'shopify', name: 'Shopify', connected: shopifyConnected, lastSync: lastSync.shopify, installHref: '/api/shopify/install', onDisconnect: disconnectShopify },
           { key: 'ebay', name: 'eBay', connected: ebayConnected, lastSync: lastSync.ebay, installHref: '/api/ebay/install', onDisconnect: disconnectEbay },
         ]}
+      />
+
+      <UnpricedDialog
+        open={showUnpriced}
+        items={valuation.unpriced}
+        onClose={() => setShowUnpriced(false)}
+        onOpenSku={setDrawerSku}
       />
 
       {drawerItem && (
@@ -1605,7 +1652,8 @@ function VerifyToggle({ sku, on, onToggle }: { sku: string; on: boolean; onToggl
  * confirms it and moves down; typing the shelf count corrects it, saved and
  * synced to the Sheet exactly as anywhere else.
  */
-function CountTable({ items, byBox, verified, thBase, empty, onStock, onSaved, onConfirm, onToggleVerified, onOpen }: {
+function CountTable({ wide, items, byBox, verified, thBase, empty, onStock, onSaved, onConfirm, onToggleVerified, onOpen }: {
+  wide: boolean;
   items: InventoryItem[];
   byBox: boolean;
   verified: Set<string>;
@@ -1626,9 +1674,9 @@ function CountTable({ items, byBox, verified, thBase, empty, onStock, onSaved, o
     empty ? <EmptyState {...empty} /> : <span className="inline-flex items-center gap-2 text-sm text-ink-2"><Spinner /> Loading inventory…</span>
   );
 
-  return (
-    <>
-      <div className="hidden overflow-clip rounded-lg border border-line bg-surface md:block">
+  if (wide) {
+    return (
+      <div className="overflow-clip rounded-lg border border-line bg-surface">
         <table className="w-full border-separate border-spacing-0">
           <thead>
             <tr className="text-left">
@@ -1690,47 +1738,49 @@ function CountTable({ items, byBox, verified, thBase, empty, onStock, onSaved, o
           </tbody>
         </table>
       </div>
+    );
+  }
 
-      <div className="space-y-2 md:hidden">
-        {items.map((item, i) => {
-          const on = verified.has(item.sku);
-          return (
-            <div key={item.sku}>
-              {byBox && boxStarts(i) && (
-                <p className={`mb-1.5 font-mono text-base font-semibold text-ink ${i === 0 ? '' : 'mt-4'}`}>
-                  {item.box_no ? `#${item.box_no}` : <span className="font-sans text-sm text-ink-3">No box</span>}
-                </p>
-              )}
-              <div className={`rounded-lg border bg-surface p-3 ${on ? 'border-[color-mix(in_oklab,var(--ok)_45%,var(--line))]' : 'border-line'}`}>
-                <div className="flex items-start justify-between gap-3">
-                  <button type="button" onClick={() => onOpen(item.sku)} aria-haspopup="dialog" className="min-w-0 text-left">
-                    <p className="truncate text-sm font-semibold text-ink">{productOf(item)}</p>
-                    <p className="flex items-center gap-2 text-xs text-ink-2">
-                      {item.variant_label && <span className="truncate">{item.variant_label}</span>}
-                      <span className="code truncate">{item.sku}</span>
-                      {!byBox && <BoxBadge box={item.box_no} />}
-                    </p>
-                  </button>
-                  <VerifyToggle sku={item.sku} on={on} onToggle={onToggleVerified} />
-                </div>
-                <div className="depo-band -mx-3 -mb-3 mt-3 rounded-b-lg border-t border-line-soft px-3 py-3">
-                  <StockAdjuster
-                    block
-                    sku={item.sku}
-                    label={labelOf(item)}
-                    value={item.shop_stock || 0}
-                    onChange={onStock}
-                    onSaved={onSaved}
-                    onConfirm={onConfirm}
-                  />
-                </div>
+  return (
+    <div className="space-y-2">
+      {items.map((item, i) => {
+        const on = verified.has(item.sku);
+        return (
+          <div key={item.sku}>
+            {byBox && boxStarts(i) && (
+              <p className={`mb-1.5 font-mono text-base font-semibold text-ink ${i === 0 ? '' : 'mt-4'}`}>
+                {item.box_no ? `#${item.box_no}` : <span className="font-sans text-sm text-ink-3">No box</span>}
+              </p>
+            )}
+            <div className={`rounded-lg border bg-surface p-3 ${on ? 'border-[color-mix(in_oklab,var(--ok)_45%,var(--line))]' : 'border-line'}`}>
+              <div className="flex items-start justify-between gap-3">
+                <button type="button" onClick={() => onOpen(item.sku)} aria-haspopup="dialog" className="min-w-0 text-left">
+                  <p className="truncate text-sm font-semibold text-ink">{productOf(item)}</p>
+                  <p className="flex items-center gap-2 text-xs text-ink-2">
+                    {item.variant_label && <span className="truncate">{item.variant_label}</span>}
+                    <span className="code truncate">{item.sku}</span>
+                    {!byBox && <BoxBadge box={item.box_no} />}
+                  </p>
+                </button>
+                <VerifyToggle sku={item.sku} on={on} onToggle={onToggleVerified} />
+              </div>
+              <div className="depo-band -mx-3 -mb-3 mt-3 rounded-b-lg border-t border-line-soft px-3 py-3">
+                <StockAdjuster
+                  block
+                  sku={item.sku}
+                  label={labelOf(item)}
+                  value={item.shop_stock || 0}
+                  onChange={onStock}
+                  onSaved={onSaved}
+                  onConfirm={onConfirm}
+                />
               </div>
             </div>
-          );
-        })}
-        {items.length === 0 && <div className="py-14 text-center">{nothing}</div>}
-      </div>
-    </>
+          </div>
+        );
+      })}
+      {items.length === 0 && <div className="py-14 text-center">{nothing}</div>}
+    </div>
   );
 }
 
@@ -1738,9 +1788,10 @@ function CountTable({ items, byBox, verified, thBase, empty, onStock, onSaved, o
  * What the stock is worth at cost. Not a filter: it covers the whole
  * catalogue, so it sits beside the status tiles rather than among them.
  */
-function StockValueTile({ value, loading }: {
-  value: { total: number; depo: number; fba: number; priced: number; unpriced: number };
+function StockValueTile({ value, loading, onShowUnpriced }: {
+  value: { total: number; depo: number; fba: number; priced: number; unpriced: InventoryItem[] };
   loading: boolean;
+  onShowUnpriced: () => void;
 }) {
   const shell = 'flex items-center gap-3 border-t border-line-soft px-4 py-2.5 xl:min-w-0 xl:flex-[1.5] xl:border-l xl:border-t-0';
   if (!loading && value.priced === 0) {
@@ -1755,19 +1806,26 @@ function StockValueTile({ value, loading }: {
     );
   }
   const breakdown = `DEPO ${gbp(value.depo)} · FBA ${gbp(value.fba)}`;
+  const unpriced = value.unpriced.length;
   return (
     <div
       className={shell}
-      title={`(DEPO + FBA) × unit cost, all products.${value.unpriced ? ` ${plural(value.unpriced, 'SKU')} with stock have no unit cost and count as £0.` : ''}`}
+      title={`(DEPO + FBA) × unit cost, all products.${unpriced ? ` ${plural(unpriced, 'SKU')} with stock ${unpriced === 1 ? 'has' : 'have'} no unit cost and ${unpriced === 1 ? 'counts' : 'count'} as £0.` : ''}`}
     >
       <span className="type-wide text-2xl font-semibold leading-none text-ink">{loading ? '–' : gbp(value.total)}</span>
       <span className="min-w-0">
         <span className="flex items-baseline gap-2">
           <span className="truncate text-sm font-semibold text-ink-2">Stock value</span>
-          {!loading && value.unpriced > 0 && (
-            <span className="shrink-0 text-xs font-medium text-[color-mix(in_oklab,var(--low)_75%,var(--ink-3))]">
-              {plural(value.unpriced, 'SKU')} unpriced
-            </span>
+          {!loading && unpriced > 0 && (
+            <button
+              type="button"
+              onClick={onShowUnpriced}
+              aria-haspopup="dialog"
+              title={`Show the ${unpriced === 1 ? 'SKU' : 'SKUs'} without a unit cost`}
+              className="shrink-0 rounded text-xs font-medium text-[color-mix(in_oklab,var(--low)_75%,var(--ink-3))] underline decoration-dotted underline-offset-2 transition-colors hover:text-low hover:decoration-solid"
+            >
+              {plural(unpriced, 'SKU')} unpriced
+            </button>
           )}
         </span>
         <span className="block truncate text-xs text-ink-3">{loading ? 'at cost' : breakdown}</span>

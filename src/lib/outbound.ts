@@ -32,6 +32,20 @@ export async function isDeductionEnabled(channel: 'amazon' | 'shopify'): Promise
   return rows[0].value === 'true';
 }
 
+/** Both channels' switches in one read, for the settings screen. */
+export async function getDeductionSettings(): Promise<Record<'amazon' | 'shopify', boolean>> {
+  const sql = getDb();
+  const rows = await sql`
+    SELECT key, value FROM settings
+    WHERE key IN ('deduct_outbound_amazon', 'deduct_outbound_shopify')
+  ` as Array<{ key: string; value: string }>;
+  const stored = new Map(rows.map(r => [r.key, r.value === 'true']));
+  return {
+    amazon: stored.get('deduct_outbound_amazon') ?? DEFAULTS.amazon,
+    shopify: stored.get('deduct_outbound_shopify') ?? DEFAULTS.shopify,
+  };
+}
+
 export async function setDeductionEnabled(
   channel: 'amazon' | 'shopify',
   enabled: boolean

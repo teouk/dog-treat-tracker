@@ -5,12 +5,15 @@ import { Providers } from "@/components/Providers";
 
 /*
  * One family, used across its width axis: wide for figures and the
- * wordmark, narrow for SKU codes. latin-ext covers the Turkish product
- * names that come in from the master workbook.
+ * wordmark, narrow for SKU codes.
+ *
+ * `subsets` only picks what is preloaded. The latin-ext face (ğ, ş, ı in
+ * Turkish names) is still in the stylesheet, and the browser fetches it the
+ * moment one of those letters is on the page.
  */
 const archivo = Archivo({
   variable: "--font-archivo",
-  subsets: ["latin", "latin-ext"],
+  subsets: ["latin"],
   axes: ["wdth"],
 });
 

@@ -1,5 +1,5 @@
 'use client';
-import { useEffect, useRef } from 'react';
+import { useEffect, useId, useRef } from 'react';
 import { IconX } from '@/components/Icons';
 
 type Props = {
@@ -25,6 +25,8 @@ export default function Dialog({
   open, onClose, title, description, children, footer, width = 'lg', locked = false,
 }: Props) {
   const ref = useRef<HTMLDialogElement>(null);
+  // Several dialogs are mounted at once, so each needs a title of its own to be named by.
+  const titleId = useId();
 
   useEffect(() => {
     const el = ref.current;
@@ -36,7 +38,7 @@ export default function Dialog({
   return (
     <dialog
       ref={ref}
-      aria-labelledby="dialog-title"
+      aria-labelledby={titleId}
       onCancel={e => { e.preventDefault(); if (!locked) onClose(); }}
       onClick={e => { if (e.target === e.currentTarget && !locked) onClose(); }}
       className={`m-auto w-[calc(100%-2rem)] ${WIDTHS[width]} max-h-[calc(100dvh-2rem)] overflow-hidden rounded-xl border border-line bg-surface p-0 shadow-lift`}
@@ -44,7 +46,7 @@ export default function Dialog({
       <div className="flex max-h-[calc(100dvh-2rem)] flex-col">
         <div className="flex items-start justify-between gap-4 border-b border-line-soft px-5 py-4">
           <div className="min-w-0">
-            <h2 id="dialog-title" className="type-wide text-lg font-semibold text-ink">{title}</h2>
+            <h2 id={titleId} className="type-wide text-lg font-semibold text-ink">{title}</h2>
             {description && <p className="mt-1 text-sm text-ink-2">{description}</p>}
           </div>
           <button

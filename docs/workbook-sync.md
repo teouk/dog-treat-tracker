@@ -287,7 +287,7 @@ will differ from the local store:
 | `WORKBOOK_PATH` | `data/glorious stok.xlsx` | Local file location |
 | `WORKBOOK_BACKUP_DIR` | `data/backups` | Pre-write backups |
 | `WORKBOOK_KEEP_BACKUPS` | `20` | Backups retained |
-| `WORKBOOK_AUTO_SYNC` | on for `local` | Sync after every stock change |
+| `WORKBOOK_AUTO_SYNC` | on for `local`, off on Vercel | Sync after every stock change |
 | `WORKBOOK_SYNC_COLUMNS` | `shopify,amazon` | Stock columns the sync may write |
 
 ## API

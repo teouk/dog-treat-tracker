@@ -1,17 +1,19 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { auth } from '@/auth';
 import { ensureSchema } from '@/lib/migrate';
-import { isDeductionEnabled, setDeductionEnabled } from '@/lib/outbound';
+import { getDeductionSettings, setDeductionEnabled } from '@/lib/outbound';
+
+async function settingsBody() {
+  const deduct = await getDeductionSettings();
+  return { deductOutboundAmazon: deduct.amazon, deductOutboundShopify: deduct.shopify };
+}
 
 export async function GET() {
   const session = await auth();
   if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
   await ensureSchema();
-  return NextResponse.json({
-    deductOutboundAmazon: await isDeductionEnabled('amazon'),
-    deductOutboundShopify: await isDeductionEnabled('shopify'),
-  });
+  return NextResponse.json(await settingsBody());
 }
 
 export async function PATCH(request: NextRequest) {
@@ -28,8 +30,5 @@ export async function PATCH(request: NextRequest) {
     await setDeductionEnabled('shopify', body.deductOutboundShopify);
   }
 
-  return NextResponse.json({
-    deductOutboundAmazon: await isDeductionEnabled('amazon'),
-    deductOutboundShopify: await isDeductionEnabled('shopify'),
-  });
+  return NextResponse.json(await settingsBody());
 }

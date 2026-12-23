@@ -112,10 +112,14 @@ export default function HistoryPage() {
     return () => observer.disconnect();
   }, [status]);
 
+  // Both feeds start while the session is still being checked rather than after
+  // it. A signed-out visitor's requests are refused and nothing comes of them.
+  const signedOut = status === 'unauthenticated';
+
   // Product names come from the inventory feed, so History uses exactly the
   // names shown on the Inventory page, including any renamed products.
   useEffect(() => {
-    if (status !== 'authenticated') return;
+    if (signedOut) return;
     let cancelled = false;
     fetch('/api/inventory')
       .then(r => r.json())
@@ -125,10 +129,10 @@ export default function HistoryPage() {
       })
       .catch(() => { /* fall back to the names the history feed carries */ });
     return () => { cancelled = true; };
-  }, [status]);
+  }, [signedOut]);
 
   useEffect(() => {
-    if (status !== 'authenticated') return;
+    if (signedOut) return;
     let cancelled = false;
     (async () => {
       setLoading(true);
@@ -145,7 +149,7 @@ export default function HistoryPage() {
       }
     })();
     return () => { cancelled = true; };
-  }, [status, period, reload]);
+  }, [signedOut, period, reload]);
 
   const q = query.trim().toLowerCase();
 

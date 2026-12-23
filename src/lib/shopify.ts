@@ -28,13 +28,20 @@ export async function saveShopifyToken(token: string, scope: string = ''): Promi
   `;
 }
 
-export async function getShopifyScope(): Promise<string | null> {
+/** Whether a store is connected and what it granted, in one read. The token itself stays here. */
+export async function getShopifyConnection(): Promise<{ connected: boolean; scope: string | null }> {
   try {
     const sql = getDb();
-    const rows = await sql`SELECT value FROM settings WHERE key = 'shopify_scope'` as Array<{ value: string }>;
-    return rows[0]?.value || null;
+    const rows = await sql`
+      SELECT
+        COALESCE(bool_or(key = 'shopify_access_token' AND value <> ''), FALSE) AS connected,
+        MAX(value) FILTER (WHERE key = 'shopify_scope') AS scope
+      FROM settings
+      WHERE key IN ('shopify_access_token', 'shopify_scope')
+    ` as Array<{ connected: boolean; scope: string | null }>;
+    return { connected: !!rows[0]?.connected, scope: rows[0]?.scope || null };
   } catch {
-    return null;
+    return { connected: false, scope: null };
   }
 }
 

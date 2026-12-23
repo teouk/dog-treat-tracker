@@ -1,4 +1,3 @@
-import { syncStockToWorkbook } from './stock-sync';
 import { WorkbookUnavailableError } from './store';
 
 /**
@@ -33,6 +32,9 @@ function autoSyncEnabled(): boolean {
   const raw = process.env.WORKBOOK_AUTO_SYNC?.trim().toLowerCase();
   if (raw === 'true' || raw === '1') return true;
   if (raw === 'false' || raw === '0') return false;
+  // A deployment has no local workbook to patch: the file is git-ignored and
+  // never shipped, so on Vercel every attempt ended in "file not found".
+  if (process.env.VERCEL) return false;
   return (process.env.WORKBOOK_DRIVER ?? 'local').toLowerCase() === 'local';
 }
 
@@ -43,6 +45,9 @@ export async function syncWorkbookAfterStockChange(
   if (!autoSyncEnabled()) return { status: 'skipped', reason: 'auto-sync disabled' };
 
   try {
+    // Loaded only when it runs. It brings in ExcelJS, which every stock route
+    // otherwise loads on a cold start just to skip this step.
+    const { syncStockToWorkbook } = await import('./stock-sync');
     const result = await syncStockToWorkbook({ reason, actor });
     return {
       status: 'synced',
