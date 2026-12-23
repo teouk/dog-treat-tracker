@@ -349,7 +349,7 @@ async function fetchFbaBatch(
           qty: n(item.totalQuantity),
           name: item.productName || '',
           asin: item.asin || '',
-          fnsku: typeof item.fnsku === 'string' ? item.fnsku.trim() : '',
+          fnsku: typeof item.fnSku === 'string' ? item.fnSku.trim() : '',
           fulfillable: n(d.fulfillableQuantity),
           inbound:
             n(d.inboundWorkingQuantity) +

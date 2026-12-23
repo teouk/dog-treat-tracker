@@ -225,6 +225,13 @@ async function authFailureChecks() {
     try { await p; return null; } catch (e) { return e; }
   };
 
+  // Amazon spells it `fnSku`; reading `fnsku` silently stored nothing for months.
+  respond(200, JSON.stringify({
+    payload: { inventorySummaries: [{ sellerSku: 'A', fnSku: ' X001TEST ', asin: 'B0', totalQuantity: 7 }] },
+  }));
+  const read = (await amazon.fetchFbaQuantities(['A'], 'tok')).map.get('A');
+  check("the FNSKU is read from Amazon's fnSku field", read?.fnsku === 'X001TEST' && read.qty === 7);
+
   respond(403, expiredBody);
   const fba = await threw(amazon.fetchFbaQuantities(['A', 'B'], 'tok'));
   check('FBA 403 throws instead of counting a failed batch',
