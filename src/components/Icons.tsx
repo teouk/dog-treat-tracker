@@ -74,6 +74,9 @@ export const IconAlert = (p: P) => (
 export const IconPallet = (p: P) => (
   <Base {...p}><rect x="4" y="4" width="7" height="7" rx="1" /><rect x="13" y="4" width="7" height="7" rx="1" /><path d="M3 14h18" /><path d="M5 14v5M12 14v5M19 14v5" /><path d="M3 19h18" /></Base>
 );
+export const IconReceipt = (p: P) => (
+  <Base {...p}><path d="M5 3v18l2.5-1.5L10 21l2-1.5 2 1.5 2.5-1.5L19 21V3l-2.5 1.5L14 3l-2 1.5L10 3 7.5 4.5z" /><path d="M9 9.5h6M9 13.5h6" /></Base>
+);
 export const IconTransfer = (p: P) => (
   <Base {...p}><path d="M3 7h13" /><path d="m12 3 4 4-4 4" /><path d="M21 17H8" /><path d="m12 13-4 4 4 4" /></Base>
 );

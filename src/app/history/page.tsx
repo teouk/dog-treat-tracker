@@ -4,7 +4,7 @@ import { useSession } from 'next-auth/react';
 import Login from '@/components/Login';
 import AppHeader, { PageSpinner } from '@/components/AppHeader';
 import {
-  IconAlert, IconChevron, IconPallet, IconPencil, IconRefresh, IconSearch, IconTransfer, IconX, Spinner,
+  IconAlert, IconChevron, IconPallet, IconPencil, IconReceipt, IconRefresh, IconSearch, IconTransfer, IconX, Spinner,
 } from '@/components/Icons';
 import type { InventoryItem } from '@/lib/inventory-view';
 import {
@@ -19,6 +19,7 @@ const TYPES: Array<{ key: TypeFilter; label: string }> = [
   { key: 'all', label: 'All movements' },
   { key: 'delivery', label: 'Deliveries' },
   { key: 'transfer', label: 'Transfers' },
+  { key: 'sale', label: 'Shop sales' },
   { key: 'manual', label: 'Manual edits' },
   { key: 'sync', label: 'Amazon syncs' },
 ];
@@ -46,6 +47,8 @@ function TypeBadge({ entry }: { entry: HistoryEntry }) {
           <IconTransfer size={13} />{entry.locations[1] === 'Shopify' ? 'Shopify transfer' : 'FBA transfer'}
         </span>
       );
+    case 'sale':
+      return <span className={`${base} bg-[color-mix(in_oklab,var(--ok)_14%,transparent)] text-ok`}><IconReceipt size={13} />Shop sale</span>;
     case 'manual':
       return <span className={`${base} bg-raised text-ink-2 shadow-[inset_0_0_0_1px_var(--line)]`}><IconPencil size={13} />Manual edit</span>;
     case 'sync':
@@ -180,7 +183,7 @@ export default function HistoryPage() {
   }, [data, q, names]);
 
   const typeCounts = useMemo(() => {
-    const counts: Record<TypeFilter, number> = { all: searched.length, delivery: 0, transfer: 0, manual: 0, sync: 0 };
+    const counts: Record<TypeFilter, number> = { all: searched.length, delivery: 0, transfer: 0, sale: 0, manual: 0, sync: 0 };
     for (const e of searched) counts[e.type]++;
     return counts;
   }, [searched]);
@@ -510,6 +513,7 @@ function EntryDetail({ entry, lineName, lineVariant, lineMatches }: {
         <div><dt className="text-xs text-ink-3">When</dt><dd className="text-ink">{new Date(entry.at).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' })}</dd></div>
         <div><dt className="text-xs text-ink-3">By</dt><dd className="text-ink">{entry.by && entry.by !== 'cron' ? entry.by : actorName(entry.by)}</dd></div>
         {entry.ok && <div><dt className="text-xs text-ink-3">Net change</dt><dd className="font-semibold text-ink">{signed(entry.net)} units in {where}</dd></div>}
+        {entry.type === 'sale' && <div><dt className="text-xs text-ink-3">Orders</dt><dd className="text-ink">{entry.detail}</dd></div>}
         {entry.type === 'transfer' && <div><dt className="text-xs text-ink-3">Shipment</dt><dd className="text-ink">{entry.detail}</dd></div>}
       </dl>
 

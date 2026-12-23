@@ -200,6 +200,7 @@ const DOT: Record<SkuEvent['kind'], string> = {
   undo: 'bg-kraft',
   delivery: 'bg-ok',
   transfer: 'bg-transfer',
+  sale: 'bg-out',
   sync: 'bg-ink-3',
 };
 

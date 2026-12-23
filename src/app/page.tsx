@@ -16,6 +16,7 @@ import {
 } from '@/components/Icons';
 import Dialog from '@/components/Dialog';
 import SkuDrawer from '@/components/SkuDrawer';
+import SalesDialog from '@/components/SalesDialog';
 import UnpricedDialog from '@/components/UnpricedDialog';
 import type { SkuMeta } from '@/lib/sku-meta';
 import {
@@ -198,6 +199,7 @@ export default function InventoryDashboard() {
   const [hideOut, setHideOut] = useState(true);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [showReceive, setShowReceive] = useState(false);
+  const [showSales, setShowSales] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [deductAmazon, setDeductAmazon] = useState(true);
   const [sheetStatus, setSheetStatus] = useState<SheetStatus | null>(null);
@@ -1075,6 +1077,7 @@ export default function InventoryDashboard() {
           now={now}
           menuItems={menuItems}
           onReceive={() => setShowReceive(true)}
+          onSales={() => setShowSales(true)}
           countMode={{ on: countMode, onToggle: toggleCountMode }}
           syncAll={{
             onClick: () => void syncAll(),
@@ -1421,6 +1424,17 @@ export default function InventoryDashboard() {
           />
         </div>
       </Dialog>
+
+      {showSales && (
+        <SalesDialog
+          onClose={() => setShowSales(false)}
+          onChanged={message => {
+            void fetchInventory();
+            refreshSheetStatusSoon();
+            flash(message, 8000);
+          }}
+        />
+      )}
 
       {showReceive && (
         <BulkReceiveModal

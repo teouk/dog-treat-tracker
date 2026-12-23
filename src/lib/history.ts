@@ -4,10 +4,11 @@
  * Every change to stock lands here as one entry with its line items:
  *   delivery — a pallet booked in with "Receive delivery" (adds to DEPO)
  *   transfer — stock sent to a channel's warehouse (comes off DEPO)
+ *   sale     — shop orders confirmed in Sales (comes off DEPO), or their undo
  *   manual   — DEPO figures typed in the Inventory table
  *   sync     — a channel sync that changed FBA, Shopify or eBay quantities
  */
-export type MovementType = 'delivery' | 'transfer' | 'manual' | 'sync';
+export type MovementType = 'delivery' | 'transfer' | 'sale' | 'manual' | 'sync';
 export type Location = 'DEPO' | 'FBA' | 'Shopify' | 'eBay';
 
 export type HistoryLine = {

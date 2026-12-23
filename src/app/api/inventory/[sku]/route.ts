@@ -182,6 +182,7 @@ type EventRow = {
 function adjustmentKind(source: string, reason: string | null): SkuEventKind {
   if (source === 'receipt') return 'delivery';
   if (source === 'outbound') return 'transfer';
+  if (source === 'sale') return 'sale';
   return reason === 'Undo' ? 'undo' : 'manual';
 }
 
@@ -189,6 +190,7 @@ function adjustmentLabel(kind: SkuEventKind, reason: string | null): string {
   switch (kind) {
     case 'delivery': return reason || 'Delivery received';
     case 'transfer': return reason || 'Sent to a channel warehouse';
+    case 'sale': return reason || 'Shop sales';
     case 'undo': return 'Undo';
     default: return reason && reason !== 'set exact' ? `DEPO edit · ${reason}` : 'DEPO edit';
   }

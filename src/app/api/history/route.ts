@@ -71,7 +71,7 @@ export async function GET(request: NextRequest) {
       FROM stock_adjustments a
       LEFT JOIN inventory i ON i.sku = a.sku
       -- Delivery lines are read from bulk_receipts below, with their note and supplier.
-      WHERE COALESCE(a.source, 'manual') IN ('manual', 'outbound')
+      WHERE COALESCE(a.source, 'manual') IN ('manual', 'outbound', 'sale')
         AND a.created_at >= ${sinceIso}
       ORDER BY a.created_at DESC, a.id DESC
       LIMIT ${CAP.adjustments}

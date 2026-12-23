@@ -28,18 +28,21 @@ export function groupAdjustments(rows: AdjRow[]): HistoryEntry[] {
 
   for (const row of rows) {
     const t = new Date(row.created_at).getTime();
-    const kind = row.source === 'outbound' ? 'transfer' : 'manual';
-    const key = `${kind}|${row.adjusted_by || ''}|${kind === 'transfer' ? row.reason || '' : ''}`;
+    const kind = row.source === 'outbound' ? 'transfer' : row.source === 'sale' ? 'sale' : 'manual';
+    // One confirmation writes all its rows at the same instant.
+    const scope = kind === 'transfer' ? row.reason || '' : kind === 'sale' ? iso(row.created_at) : '';
+    const key = `${kind}|${row.adjusted_by || ''}|${scope}`;
 
     if (!current || current.key !== key || current.oldest - t > SESSION_GAP_MS) {
       const toShopify = kind === 'transfer' && /shopify/i.test(row.reason || '');
       const entry: HistoryEntry = {
-        id: `${kind === 'transfer' ? 't' : 'm'}-${row.id}`,
+        id: `${kind[0]}-${row.id}`,
         type: kind,
         at: iso(row.created_at),
         by: row.adjusted_by,
-        title: kind === 'transfer' ? (toShopify ? 'Sent to Shopify' : 'Sent to FBA') : 'Manual DEPO edit',
-        detail: kind === 'transfer' ? row.reason : null,
+        title: kind === 'transfer' ? (toShopify ? 'Sent to Shopify' : 'Sent to FBA')
+          : kind === 'sale' ? (row.delta > 0 ? 'Sales undone' : 'Shop sales') : 'Manual DEPO edit',
+        detail: kind === 'manual' ? null : row.reason,
         note: null,
         locations: kind === 'transfer' ? ['DEPO', toShopify ? 'Shopify' : 'FBA'] : ['DEPO'],
         measured: 'DEPO',

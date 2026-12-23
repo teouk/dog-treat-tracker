@@ -87,7 +87,7 @@ export function hasMetaFields(body: Record<string, unknown>): boolean {
 // The drawer's read model
 // --------------------------------------------------------------------------
 
-export type SkuEventKind = 'manual' | 'undo' | 'delivery' | 'transfer' | 'sync';
+export type SkuEventKind = 'manual' | 'undo' | 'delivery' | 'transfer' | 'sale' | 'sync';
 
 export type SkuEvent = {
   id: string;

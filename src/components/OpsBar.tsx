@@ -1,7 +1,7 @@
 'use client';
 import { Fragment, useId } from 'react';
 import Menu, { type MenuItem } from '@/components/Menu';
-import { IconAlert, IconChevronDown, IconClipboardCheck, IconExternal, IconPallet, IconRefresh, Spinner } from '@/components/Icons';
+import { IconAlert, IconChevronDown, IconClipboardCheck, IconExternal, IconPallet, IconReceipt, IconRefresh, Spinner } from '@/components/Icons';
 import { formatExact, formatShort } from '@/lib/format';
 
 export type ChannelPill = {
@@ -151,12 +151,13 @@ function Pill({ c, now }: { c: ChannelPill; now: number }) {
  * all up to date, the individual syncs behind its menu, and Receive delivery.
  * Filters live in the bar below; nothing here changes what the table shows.
  */
-export default function OpsBar({ channels, now, syncAll, menuItems, onReceive, countMode }: {
+export default function OpsBar({ channels, now, syncAll, menuItems, onReceive, onSales, countMode }: {
   channels: ChannelPill[];
   now: number;
   syncAll: SyncAllState;
   menuItems: MenuItem[];
   onReceive: () => void;
+  onSales: () => void;
   countMode: { on: boolean; onToggle: () => void };
 }) {
   const r = syncAll.running;
@@ -223,11 +224,24 @@ export default function OpsBar({ channels, now, syncAll, menuItems, onReceive, c
         </button>
 
         <button
+          onClick={onSales}
+          aria-haspopup="dialog"
+          aria-label="Shop sales"
+          title="Take Shopify sales off DEPO"
+          className={`${quiet} inline-flex h-11 w-11 shrink-0 items-center justify-center gap-2 rounded-lg lg:w-auto lg:px-3.5`}
+        >
+          <IconReceipt size={17} className="text-ink-2" />
+          <span className="hidden lg:inline">Sales</span>
+        </button>
+
+        <button
           onClick={onReceive}
+          aria-label="Receive delivery"
           className="inline-flex h-11 flex-1 items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-kraft px-3 text-sm font-semibold text-kraft-ink transition-colors hover:bg-kraft-strong sm:flex-none sm:px-4"
         >
           <IconPallet size={18} className="hidden sm:block" />
-          Receive delivery
+          {/* Shortened on a phone, where four controls share the row. */}
+          <span>Receive<span className="hidden sm:inline"> delivery</span></span>
         </button>
       </div>
     </div>

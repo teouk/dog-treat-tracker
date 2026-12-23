@@ -11,6 +11,7 @@
     "workbook:dry-run": "tsx scripts/workbook-dry-run.ts",
     "workbook:import-depot": "tsx scripts/import-depot-from-workbook.ts",
     "workbook:import-missing": "tsx scripts/import-missing-products.ts",
+    "verify:sales": "tsx scripts/verify-sales.ts",
     "verify:amazon": "tsx scripts/verify-amazon-client.ts",
     "workbook:mirror": "tsx scripts/mirror-workbook-to-onedrive.ts",
     "workbook:import-catalogue": "tsx scripts/import-catalogue-from-workbook.ts",

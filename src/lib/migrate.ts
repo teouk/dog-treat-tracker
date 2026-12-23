@@ -192,6 +192,35 @@ const SCHEMA: string[] = [
   `CREATE INDEX IF NOT EXISTS idx_sync_runs_created ON sync_runs(created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_sync_run_items_run ON sync_run_items(run_id)`,
 
+  // --- shop sales taken off DEPO (docs/sales.md) ---
+  // The primary key is what stops an order line being deducted twice.
+  `
+    CREATE TABLE IF NOT EXISTS sales_lines (
+      channel    TEXT NOT NULL,
+      line_id    TEXT NOT NULL,
+      order_id   TEXT NOT NULL,
+      order_name TEXT,
+      sku        TEXT NOT NULL,
+      quantity   INTEGER NOT NULL,
+      ordered_at TIMESTAMPTZ,
+      batch_id   TEXT NOT NULL,
+      PRIMARY KEY (channel, line_id)
+    )
+  `,
+  `CREATE INDEX IF NOT EXISTS idx_sales_lines_batch ON sales_lines(batch_id)`,
+  `
+    CREATE TABLE IF NOT EXISTS sales_batches (
+      id           TEXT PRIMARY KEY,
+      channel      TEXT NOT NULL,
+      confirmed_by TEXT,
+      order_count  INTEGER NOT NULL,
+      items        JSONB NOT NULL,
+      created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      undone_at    TIMESTAMPTZ,
+      undone_by    TEXT
+    )
+  `,
+
   // --- Google Sheets bridge sync (docs/google-sheets-sync.md) ---
   // Amazon's fulfilment-network SKU, captured from the FBA summaries the stock
   // sync already fetches. The bridge sheet carries it beside each SKU, so it
