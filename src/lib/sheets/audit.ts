@@ -78,7 +78,7 @@ export function buildAuditGrid(r: AuditReport): CellValue[][] {
     ...statusBlock(r.at, r.trigger, r.actor, 'OK'),
     ['Figures below from', ukTime(r.at)],
     ['Spreadsheet', r.spreadsheetTitle],
-    ['Target', `${r.tabName} rows ${SHEET_FIRST_DATA_ROW}–${SHEET_LAST_ROW}; only G (Depot), H (Shopify) and I (Amazon) are written`],
+    ['Target', `${r.tabName} rows ${SHEET_FIRST_DATA_ROW}–${SHEET_LAST_ROW}; only G (Depot) and I (Amazon) are written`],
     ['Layout found', layoutText],
     ['Matched rows', match.matched.length],
     ['Rows changed this run', plan.rowsChanged],
@@ -96,8 +96,8 @@ export function buildAuditGrid(r: AuditReport): CellValue[][] {
     ),
     ...section(
       'UNLISTED ACTIVE APP SKUs — DEPO + FBA above zero but not in the sheet, so not valued',
-      ['App SKU', 'Name', 'DEPO', 'FBA', 'Shopify'],
-      match.unlisted.map(i => [i.sku, i.name ?? '', i.shop_stock, i.fba_quantity, i.shopify_quantity]),
+      ['App SKU', 'Name', 'DEPO', 'FBA'],
+      match.unlisted.map(i => [i.sku, i.name ?? '', i.shop_stock, i.fba_quantity]),
     ),
     ...section(
       `MATCHED ROWS OUTSIDE MASTER VALUATION — GLORIOUS!J${VALUATION_LAST_ROW + 1} sums only rows ${SHEET_FIRST_DATA_ROW}–${VALUATION_LAST_ROW}`,

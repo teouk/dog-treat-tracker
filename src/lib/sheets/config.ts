@@ -23,14 +23,14 @@ export const AUDIT_TAB_NAME = 'Sync_Audit';
 export const DEFAULT_TAB_NAME = 'Glorious_Stok';
 
 /**
- * The only three columns the sync may ever write. Fixed by the master
+ * The only two columns the sync may ever write. H (Shopify) is left alone:
+ * those packs are made up from bulk to order, so the figure is not stock. Fixed by the master
  * workbook's IMPORTRANGE and its `(Depot + Amazon) × price` formula, so they
  * are constants rather than configuration — and their headers are verified on
  * every read before anything is written.
  */
 export const STOCK_COLUMNS = {
   depot: 'G',
-  shopify: 'H',
   amazon: 'I',
 } as const;
 export type StockField = keyof typeof STOCK_COLUMNS;

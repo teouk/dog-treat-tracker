@@ -5,8 +5,8 @@ import { IconAlert, IconChevronDown, IconClipboardCheck, IconExternal, IconPalle
 import { formatExact, formatShort } from '@/lib/format';
 
 export type ChannelPill = {
-  key: 'amazon' | 'shopify' | 'ebay' | 'sheet';
-  /** Pill label: "FBA", "Shopify", "eBay", "Sheet". */
+  key: 'amazon' | 'sheet';
+  /** Pill label: "FBA", "Sheet". */
   name: string;
   /** Tooltip heading: "Amazon FBA stock", "Google Sheet". */
   fullName: string;

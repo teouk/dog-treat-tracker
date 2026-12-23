@@ -1,11 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { auth } from '@/auth';
 import { ensureSchema } from '@/lib/migrate';
-import { getDeductionSettings, setDeductionEnabled } from '@/lib/outbound';
+import { isDeductionEnabled, setDeductionEnabled } from '@/lib/outbound';
 
 async function settingsBody() {
-  const deduct = await getDeductionSettings();
-  return { deductOutboundAmazon: deduct.amazon, deductOutboundShopify: deduct.shopify };
+  return { deductOutboundAmazon: await isDeductionEnabled('amazon') };
 }
 
 export async function GET() {
@@ -25,9 +24,6 @@ export async function PATCH(request: NextRequest) {
 
   if (typeof body.deductOutboundAmazon === 'boolean') {
     await setDeductionEnabled('amazon', body.deductOutboundAmazon);
-  }
-  if (typeof body.deductOutboundShopify === 'boolean') {
-    await setDeductionEnabled('shopify', body.deductOutboundShopify);
   }
 
   return NextResponse.json(await settingsBody());

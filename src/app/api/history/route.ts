@@ -111,6 +111,7 @@ export async function GET(request: NextRequest) {
       LEFT JOIN sync_run_items it ON it.run_id = s.id
       LEFT JOIN inventory inv     ON inv.sku = it.sku
       WHERE s.created_at >= ${sinceIso}
+        AND s.channel = 'amazon' -- old Shopify and eBay runs are kept, not shown
       GROUP BY s.id
       ORDER BY s.created_at DESC, s.id DESC
       LIMIT ${CAP.runs}

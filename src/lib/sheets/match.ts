@@ -37,7 +37,6 @@ const colIndex = (letter: string) => letter.charCodeAt(0) - 65;
 
 const STOCK_KEYS: Record<StockField, { key: ColumnKey; label: string }> = {
   depot: { key: 'depotStock', label: 'Depot On Hand' },
-  shopify: { key: 'shopifyQty', label: 'Shopify Qty' },
   amazon: { key: 'amazonQty', label: 'Amazon_Qty_UK' },
 };
 
@@ -53,7 +52,7 @@ export function cellText(value: CellValue | undefined): string {
 /**
  * Check the header row before anything is written.
  *
- * The three stock columns are fixed at G, H and I — the master workbook's
+ * The two stock columns are fixed at G and I — the master workbook's
  * IMPORTRANGE and formulas depend on that — so their headers must match
  * exactly (an alias verbatim, after normalisation). The SKU, FNSKU and product
  * columns are found by header anywhere in B–F, because the sheet's own order
@@ -114,7 +113,7 @@ export type SheetRow = {
   hasContent: boolean;
 };
 
-const FIELDS: StockField[] = ['depot', 'shopify', 'amazon'];
+const FIELDS: StockField[] = ['depot', 'amazon'];
 
 function isFormula(value: CellValue | undefined): boolean {
   return typeof value === 'string' && value.trim().startsWith('=');
@@ -173,7 +172,6 @@ export type InventoryRecord = {
   fnsku: string | null;
   name: string | null;
   shop_stock: number;
-  shopify_quantity: number;
   fba_quantity: number;
 };
 
@@ -308,7 +306,7 @@ export function matchSheet(
       rowNumber: r.rowNumber,
       sku: r.sku,
       depot: readQuantity(r.values.depot) ?? 0,
-      shopify: readQuantity(r.values.shopify) ?? 0,
+      shopify: 0, // column H is not read as stock
       amazon: readQuantity(r.values.amazon) ?? 0,
     })));
     warnings.push(...dispositions.warnings);
@@ -476,7 +474,6 @@ export function desiredValues(record: InventoryRecord): Record<StockField, numbe
   const int = (v: number) => (Number.isFinite(Number(v)) ? Math.trunc(Number(v)) : 0);
   return {
     depot: int(record.shop_stock),
-    shopify: int(record.shopify_quantity),
     amazon: int(record.fba_quantity),
   };
 }
@@ -536,7 +533,7 @@ export class UnsafeWriteError extends Error {
 }
 
 /**
- * The last check before a write request is built: every cell must be G, H or
+ * The last check before a write request is built: every cell must be G or
  * I, on a data row, on a row this same read matched, holding a whole number,
  * and written once. A failure here is a bug, so it throws rather than
  * dropping the offending cell — nothing in the batch is sent.
@@ -553,8 +550,8 @@ export function assertSafeStockWrites(
       throw new UnsafeWriteError(`Write to ${w.range} is outside ${tabName}`);
     }
     const ref = w.range.slice(prefix.length);
-    const m = /^([GHI])(\d+)$/.exec(ref);
-    if (!m) throw new UnsafeWriteError(`Write to ${w.range} is not a single G, H or I cell`);
+    const m = /^([GI])(\d+)$/.exec(ref);
+    if (!m) throw new UnsafeWriteError(`Write to ${w.range} is not a single G or I cell`);
     const row = Number(m[2]);
     if (row < SHEET_FIRST_DATA_ROW || row > SHEET_LAST_ROW) {
       throw new UnsafeWriteError(`Write to ${w.range} is outside rows ${SHEET_FIRST_DATA_ROW}–${SHEET_LAST_ROW}`);

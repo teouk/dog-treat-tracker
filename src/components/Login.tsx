@@ -29,7 +29,7 @@ export default function Login() {
           <h1>
             <Logo height={112} className="h-24 sm:h-28" />
           </h1>
-          <p className="mt-5 text-sm text-ink-2">Stock across DEPO, Amazon, Shopify and eBay</p>
+          <p className="mt-5 text-sm text-ink-2">Stock across DEPO and Amazon FBA</p>
         </div>
 
         <div className="rounded-xl border border-line bg-surface p-6 shadow-lift">

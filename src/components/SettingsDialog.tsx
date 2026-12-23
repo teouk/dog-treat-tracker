@@ -1,25 +1,15 @@
 'use client';
 import { useState } from 'react';
 import Dialog from '@/components/Dialog';
-import { IconAlert, Spinner } from '@/components/Icons';
+import { Spinner } from '@/components/Icons';
 import { formatWhen } from '@/lib/format';
-
-type Connection = {
-  key: 'amazon' | 'shopify' | 'ebay';
-  name: string;
-  connected: boolean;
-  lastSync: Date | null;
-  /** Absent for Amazon, whose credentials live on the server. */
-  installHref?: string;
-  onDisconnect?: () => Promise<void>;
-};
 
 type Props = {
   open: boolean;
   onClose: () => void;
   deductAmazon: boolean;
   onDeductAmazon: (enabled: boolean) => Promise<void>;
-  connections: Connection[];
+  amazonLastSync: Date | null;
 };
 
 function Switch({ checked, onChange, disabled, labelledBy, describedBy }: {
@@ -48,101 +38,12 @@ function Switch({ checked, onChange, disabled, labelledBy, describedBy }: {
   );
 }
 
-function ConnectionRow({ c }: { c: Connection }) {
-  const [confirming, setConfirming] = useState(false);
-  const [busy, setBusy] = useState(false);
-
-  async function disconnect() {
-    if (!c.onDisconnect) return;
-    setBusy(true);
-    try {
-      await c.onDisconnect();
-      setConfirming(false);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <li className="px-5 py-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="min-w-0">
-          <p className="flex items-center gap-2 text-sm font-semibold text-ink">
-            <span
-              aria-hidden
-              className={`h-2 w-2 rounded-full ${c.connected ? 'bg-ok' : 'border border-ink-3'}`}
-            />
-            {c.name}
-          </p>
-          <p className="mt-0.5 text-sm text-ink-2">
-            {c.key === 'amazon'
-              ? 'Connected with the seller credentials stored on the server.'
-              : c.connected ? 'Connected.' : 'Not connected.'}
-            {c.connected && c.lastSync && <> Last sync {formatWhen(c.lastSync)}.</>}
-          </p>
-        </div>
-
-        {c.key !== 'amazon' && (c.connected ? (
-          !confirming && (
-            <button
-              onClick={() => setConfirming(true)}
-              className="rounded-md border border-line px-3 py-1.5 text-sm font-semibold text-ink-2 transition-colors hover:border-out hover:text-out"
-            >
-              Disconnect…
-            </button>
-          )
-        ) : (
-          <a
-            href={c.installHref}
-            className="rounded-md border border-line bg-raised px-3 py-1.5 text-sm font-semibold text-ink transition-colors hover:border-kraft"
-          >
-            Connect {c.name}
-          </a>
-        ))}
-      </div>
-
-      {confirming && (
-        <div
-          role="alertdialog"
-          aria-label={`Disconnect ${c.name}`}
-          className="mt-3 rounded-lg border border-[color-mix(in_oklab,var(--out)_45%,var(--line))] bg-[color-mix(in_oklab,var(--out)_8%,var(--surface))] p-3"
-        >
-          <p className="flex gap-2 text-sm text-ink">
-            <IconAlert size={16} className="mt-0.5 shrink-0 text-out" />
-            <span>
-              {c.name} stock will stop updating until you authorise it again. Stock figures
-              already in the table stay as they are.
-            </span>
-          </p>
-          <div className="mt-3 flex justify-end gap-2">
-            <button
-              onClick={() => setConfirming(false)}
-              disabled={busy}
-              className="rounded-md px-3 py-1.5 text-sm font-semibold text-ink-2 hover:bg-raised hover:text-ink"
-            >
-              Keep connected
-            </button>
-            <button
-              onClick={disconnect}
-              disabled={busy}
-              className="inline-flex items-center gap-2 rounded-md bg-out px-3 py-1.5 text-sm font-semibold text-canvas transition-opacity hover:opacity-90 disabled:opacity-60"
-            >
-              {busy && <Spinner size={13} />}
-              Disconnect {c.name}
-            </button>
-          </div>
-        </div>
-      )}
-    </li>
-  );
-}
-
 /**
- * Settings that change how stock is calculated, and the channel
- * connections. Kept behind a dialog so none of it sits under a long table
+ * Settings that change how stock is calculated, and the Amazon
+ * connection. Kept behind a dialog so none of it sits under a long table
  * where it can be clicked by accident.
  */
-export default function SettingsDialog({ open, onClose, deductAmazon, onDeductAmazon, connections }: Props) {
+export default function SettingsDialog({ open, onClose, deductAmazon, onDeductAmazon, amazonLastSync }: Props) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
@@ -163,7 +64,7 @@ export default function SettingsDialog({ open, onClose, deductAmazon, onDeductAm
       open={open}
       onClose={onClose}
       title="Settings"
-      description="Stock rules and channel connections. Changes apply straight away."
+      description="Stock rules and the Amazon connection. Changes apply straight away."
       width="md"
     >
       <section aria-labelledby="rules-heading">
@@ -193,10 +94,17 @@ export default function SettingsDialog({ open, onClose, deductAmazon, onDeductAm
       </section>
 
       <section aria-labelledby="connections-heading" className="mt-2 border-t border-line-soft">
-        <h3 id="connections-heading" className="px-5 pb-1 pt-4 text-sm font-semibold text-ink-2">Connections</h3>
-        <ul className="divide-y divide-line-soft pb-2">
-          {connections.map(c => <ConnectionRow key={c.key} c={c} />)}
-        </ul>
+        <h3 id="connections-heading" className="px-5 pb-1 pt-4 text-sm font-semibold text-ink-2">Connection</h3>
+        <div className="px-5 pb-5 pt-3">
+          <p className="flex items-center gap-2 text-sm font-semibold text-ink">
+            <span aria-hidden className="h-2 w-2 rounded-full bg-ok" />
+            Amazon
+          </p>
+          <p className="mt-0.5 text-sm text-ink-2">
+            Connected with the seller credentials stored on the server.
+            {amazonLastSync && <> Last sync {formatWhen(amazonLastSync)}.</>}
+          </p>
+        </div>
       </section>
     </Dialog>
   );

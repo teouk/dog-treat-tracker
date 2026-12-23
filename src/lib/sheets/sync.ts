@@ -72,7 +72,6 @@ export async function loadInventory(): Promise<InventoryRecord[]> {
       fnsku,
       COALESCE(NULLIF(shop_name, ''), product_name) AS name,
       COALESCE(shop_stock, 0)::int       AS shop_stock,
-      COALESCE(shopify_quantity, 0)::int AS shopify_quantity,
       COALESCE(fba_quantity, 0)::int     AS fba_quantity
     FROM inventory
   `) as InventoryRecord[];

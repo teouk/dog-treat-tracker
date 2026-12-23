@@ -185,8 +185,6 @@ export default function InventoryDashboard() {
   const [loadFailed, setLoadFailed] = useState(false);
   const [amazonLoading, setAmazonLoading] = useState(false);
   const [fullSyncLoading, setFullSyncLoading] = useState(false);
-  const [shopifyLoading, setShopifyLoading] = useState(false);
-  const [ebayLoading, setEbayLoading] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
@@ -198,10 +196,6 @@ export default function InventoryDashboard() {
   const [verified, setVerified] = useState<Set<string>>(() => new Set(storedCount().verified));
   // On by default every visit: the page opens on stock that needs action.
   const [hideOut, setHideOut] = useState(true);
-  // Taken as connected until the server says otherwise, so "Connect" never
-  // flashes up on a store that already is.
-  const [shopifyConnected, setShopifyConnected] = useState(true);
-  const [ebayConnected, setEbayConnected] = useState(true);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [showReceive, setShowReceive] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
@@ -274,12 +268,6 @@ export default function InventoryDashboard() {
       if (Array.isArray(body)) setInventory(body);
       setLoadFailed(!Array.isArray(body));
       setFetching(false);
-    });
-    void load('/api/shopify/status', body => {
-      if (body) setShopifyConnected(!!(body as { connected?: boolean }).connected);
-    });
-    void load('/api/ebay/status', body => {
-      if (body) setEbayConnected(!!(body as { connected?: boolean }).connected);
     });
     void load('/api/settings', body => {
       const deduct = (body as { deductOutboundAmazon?: unknown } | null)?.deductOutboundAmazon;
@@ -512,82 +500,17 @@ export default function InventoryDashboard() {
     setFullSyncLoading(false);
   }
 
-  async function shopifyCore(skipSheet: boolean): Promise<StepResult> {
-    const res = await fetch(skipSheet ? '/api/sync/shopify?sheet=skip' : '/api/sync/shopify');
-    const body = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(body.error || 'Sync failed');
-    await fetchInventory();
-    if (!skipSheet) refreshSheetStatusSoon();
-    return {
-      message: `Synced ${body.upserted || 0} variants across ${body.grouped || 0} products`,
-      short: `Shopify ${body.upserted || 0} variants`,
-    };
-  }
-
-  async function triggerShopifySync() {
-    progress('Syncing Shopify…');
-    try {
-      flash((await runStep('shopify', setShopifyLoading, () => shopifyCore(false))).message);
-    } catch (e) {
-      flash((e as Error).message, 5000, 'error');
-    }
-  }
-
-  async function ebayCore(skipSheet: boolean): Promise<StepResult> {
-    const res = await fetch(skipSheet ? '/api/sync/ebay?sheet=skip' : '/api/sync/ebay');
-    const body = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(body.message || body.error || 'Sync failed');
-    await fetchInventory();
-    if (!skipSheet) refreshSheetStatusSoon();
-
-    const bits = [`${body.matched || 0} matched`];
-    if (body.unmatchedCount) bits.push(`${body.unmatchedCount} unmatched`);
-    if (body.duplicateCount) bits.push(`${body.duplicateCount} on multiple listings`);
-    if (body.clearedStale) bits.push(`${body.clearedStale} cleared`);
-
-    if (body.duplicates?.length) {
-      console.warn(
-        `[ebay] ${body.duplicates.length} SKU(s) are listed more than once. eBay sells ` +
-        'from each listing independently, so these quantities are sums and may oversell:'
-      );
-      console.table(body.duplicates);
-    }
-
-    // The unmatched list is the working document for relabelling listings in
-    // eBay, and is far too long to read in a toast.
-    if (body.unmatched?.length) {
-      console.table(body.unmatched);
-      console.info('[ebay] full unmatched list logged above — see docs/ebay-sync.md');
-    }
-
-    return {
-      message: `eBay: ${bits.join(', ')} of ${body.listingsReturned || 0} listings`,
-      short: `eBay ${body.matched || 0} matched`,
-    };
-  }
-
-  async function triggerEbaySync() {
-    progress('Syncing eBay…');
-    try {
-      flash((await runStep('ebay', setEbayLoading, () => ebayCore(false))).message, 9000);
-    } catch (e) {
-      flash((e as Error).message, 15000, 'error');
-    }
-  }
-
   /**
-   * Sync all: Amazon stock, Shopify, eBay, then one Google Sheet write.
+   * Sync all: Amazon stock, then one Google Sheet write.
    *
-   * The channel calls carry `?sheet=skip` so none of them schedules its own
-   * sheet sync; the single awaited sheet step at the end sees all of them.
+   * The Amazon call carries `?sheet=skip` so it does not schedule its own
+   * sheet sync; the single awaited sheet step at the end sees its result.
    * Like the daily cron, a failing step does not stop the ones after it.
    */
   async function syncAll() {
     const steps: Array<{ key: ChannelKey; label: string; setBusy: (b: boolean) => void; core: () => Promise<StepResult> }> = [
       { key: 'amazon', label: 'Amazon', setBusy: setAmazonLoading, core: () => amazonStockCore(true) },
     ];
-    if (shopifyConnected) steps.push({ key: 'shopify', label: 'Shopify', setBusy: setShopifyLoading, core: () => shopifyCore(true) });
-    if (ebayConnected) steps.push({ key: 'ebay', label: 'eBay', setBusy: setEbayLoading, core: () => ebayCore(true) });
     if (sheetStatus?.state === 'ready') steps.push({ key: 'sheet', label: 'Sheet', setBusy: setSheetLoading, core: sheetSyncCore });
 
     const done: string[] = [];
@@ -606,19 +529,6 @@ export default function InventoryDashboard() {
 
     if (failed.length === 0) flash(`All synced — ${done.join(' · ')}`, 8000);
     else flash(`Synced ${done.length} of ${steps.length}. ${failed.join(' · ')}`, 15000, 'error');
-  }
-
-  // Confirmation happens in the settings dialog before either of these runs.
-  async function disconnectEbay() {
-    await fetch('/api/ebay/disconnect', { method: 'POST' });
-    setEbayConnected(false);
-    flash('eBay disconnected');
-  }
-
-  async function disconnectShopify() {
-    await fetch('/api/shopify/disconnect', { method: 'POST' });
-    setShopifyConnected(false);
-    flash('Shopify disconnected');
   }
 
   async function saveDeduction(enabled: boolean) {
@@ -784,8 +694,6 @@ export default function InventoryDashboard() {
 
   const channelItems = useMemo(() => {
     if (channel === 'amazon') return inventory.filter(i => i.on_amazon !== false);
-    if (channel === 'shopify') return inventory.filter(i => i.on_shopify === true);
-    if (channel === 'ebay') return inventory.filter(i => i.on_ebay === true);
     return inventory;
   }, [inventory, channel]);
 
@@ -938,7 +846,7 @@ export default function InventoryDashboard() {
   const allExpanded = families.length > 0 && families.every(g => expanded.has(g.key));
 
   const lastSync = useMemo(() => {
-    const latest = (field: 'last_sync_at' | 'shopify_synced_at' | 'ebay_synced_at') => {
+    const latest = (field: 'last_sync_at') => {
       const times = inventory
         .map(i => i[field])
         .filter((d): d is string => !!d)
@@ -947,8 +855,6 @@ export default function InventoryDashboard() {
     };
     return {
       amazon: latest('last_sync_at'),
-      shopify: latest('shopify_synced_at'),
-      ebay: latest('ebay_synced_at'),
     };
   }, [inventory]);
 
@@ -968,24 +874,19 @@ export default function InventoryDashboard() {
   if (authStatus === 'unauthenticated') return <Login />;
 
   // FBA and DEPO are the two inputs to Total, so they show on every tab —
-  // hiding them on the Shopify tab left a Total with no visible source.
-  // The Shopify column is informational and hidden on the Amazon tab.
-  const showShopify = channel === 'all' || channel === 'shopify';
-  const showEbay = channel === 'all' || channel === 'ebay';
-  // Product, FBA, DEPO, Total, Status, plus Shopify and eBay when shown.
-  const colSpan = 5 + (showShopify ? 1 : 0) + (showEbay ? 1 : 0);
+  // hiding them on a channel tab left a Total with no visible source.
+  // Product, FBA, DEPO, Total, Status.
+  const colSpan = 5;
 
   const drawerItem = drawerSku ? inventory.find(i => i.sku === drawerSku) ?? null : null;
 
   const channelTabs: Array<{ key: Channel; label: string; short: string }> = [
-    { key: 'all', label: 'All channels', short: 'All' },
+    { key: 'all', label: 'All products', short: 'All' },
     { key: 'amazon', label: 'Amazon', short: 'Amazon' },
-    { key: 'shopify', label: 'Shopify', short: 'Shopify' },
-    { key: 'ebay', label: 'eBay', short: 'eBay' },
   ];
 
   const anyAmazonBusy = amazonLoading || fullSyncLoading;
-  const anyBusy = anyAmazonBusy || shopifyLoading || ebayLoading || sheetLoading || !!syncAllRun;
+  const anyBusy = anyAmazonBusy || sheetLoading || !!syncAllRun;
   const queued = (key: ChannelKey) => !!syncAllRun?.pending.includes(key);
   const failed = (key: ChannelKey, label: string) =>
     syncErrors[key] ? { tone: 'error' as const, short: 'Failed', detail: `${label} failed: ${syncErrors[key]}` } : null;
@@ -1009,30 +910,6 @@ export default function InventoryDashboard() {
             }
           : null),
       notes: ['Refreshed automatically every morning. The full refresh (listings, variations, inbound shipments) is in the Sync all menu.'],
-    },
-    {
-      key: 'shopify',
-      name: 'Shopify',
-      fullName: 'Shopify stock',
-      connected: shopifyConnected,
-      installHref: '/api/shopify/install',
-      lastSync: lastSync.shopify,
-      loading: fetching,
-      busy: shopifyLoading,
-      queued: queued('shopify'),
-      issue: failed('shopify', 'The last sync'),
-    },
-    {
-      key: 'ebay',
-      name: 'eBay',
-      fullName: 'eBay stock',
-      connected: ebayConnected,
-      installHref: '/api/ebay/install',
-      lastSync: lastSync.ebay,
-      loading: fetching,
-      busy: ebayLoading,
-      queued: queued('ebay'),
-      issue: failed('ebay', 'The last sync'),
     },
   ];
 
@@ -1083,7 +960,7 @@ export default function InventoryDashboard() {
     });
   }
 
-  const syncSteps = ['Amazon', shopifyConnected && 'Shopify', ebayConnected && 'eBay', sheetReady && 'the Google Sheet']
+  const syncSteps = ['Amazon', sheetReady && 'the Google Sheet']
     .filter(Boolean) as string[];
 
   const menuItems: MenuItem[] = [
@@ -1098,17 +975,11 @@ export default function InventoryDashboard() {
       icon: <IconLayers size={15} />, busy: fullSyncLoading, disabled: anyAmazonBusy || !!syncAllRun,
       onSelect: e => void runAmazonSync({ fresh: e.shiftKey }),
     },
-    shopifyConnected
-      ? { kind: 'action', key: 'shopify', label: 'Sync Shopify', icon: <IconRefresh size={15} />, busy: shopifyLoading, disabled: !!syncAllRun, onSelect: () => void triggerShopifySync() }
-      : { kind: 'link', key: 'shopify', label: 'Connect Shopify', icon: <IconExternal size={15} />, href: '/api/shopify/install' },
-    ebayConnected
-      ? { kind: 'action', key: 'ebay', label: 'Sync eBay', icon: <IconRefresh size={15} />, busy: ebayLoading, disabled: !!syncAllRun, onSelect: () => void triggerEbaySync() }
-      : { kind: 'link', key: 'ebay', label: 'Connect eBay', icon: <IconExternal size={15} />, href: '/api/ebay/install' },
   ];
   if (sheetStatus && sheetStatus.state !== 'off') {
     menuItems.push({ kind: 'divider', key: 'sheet-divider' });
     menuItems.push({
-      kind: 'action', key: 'sheet', label: 'Sync Google Sheet', hint: 'Write DEPO, Shopify and FBA figures now',
+      kind: 'action', key: 'sheet', label: 'Sync Google Sheet', hint: 'Write DEPO and FBA figures now',
       icon: <IconRefresh size={15} />, busy: sheetLoading, disabled: !!syncAllRun || !sheetReady,
       onSelect: () => void triggerSheetSync(),
     });
@@ -1164,7 +1035,7 @@ export default function InventoryDashboard() {
     : loadFailed && inventory.length === 0
       ? { message: 'The inventory did not load. Check the connection and try again.', actions: [{ label: 'Try again', onClick: () => void retryLoad() }] }
     : allGroups.length === 0
-      ? { message: 'No products yet. Run a full Amazon refresh or a Shopify sync to import the catalogue.', actions: [] }
+      ? { message: 'No products yet. Run a full Amazon refresh to import the catalogue.', actions: [] }
       : otherStatusMatches > 0
         ? {
             message: `No ${statusLabel} matches for “${searchQuery.trim()}”, but ${
@@ -1209,7 +1080,7 @@ export default function InventoryDashboard() {
             onClick: () => void syncAll(),
             disabled: anyBusy,
             running: syncAllRun,
-            title: `Sync ${syncSteps.join(', then ')}${sheetReady ? ' once, after the channels' : ''}`,
+            title: `Sync ${syncSteps.join(', then ')}${sheetReady ? ' once, after Amazon' : ''}`,
           }}
         />
 
@@ -1366,13 +1237,6 @@ export default function InventoryDashboard() {
           </div>
         </div>
 
-        {channel === 'ebay' && !ebayConnected && !fetching && (
-          <ConnectCallout name="eBay" href="/api/ebay/install" text="Authorise eBay to pull listing quantities into the eBay column." />
-        )}
-        {channel === 'shopify' && !shopifyConnected && !fetching && (
-          <ConnectCallout name="Shopify" href="/api/shopify/install" text="Connect your store to sync stock and group variants automatically." />
-        )}
-
         <div className="mb-2 flex items-center justify-between gap-4 text-[13px] text-ink-2">
           <p aria-live="polite">
             {fetching ? 'Loading inventory…' : (
@@ -1436,8 +1300,6 @@ export default function InventoryDashboard() {
                     </span>
                     <span className="block text-[11.5px] text-ink-3">warehouse, editable</span>
                   </th>
-                  {showShopify && <th className={`${thBase} w-[96px] text-right`}><ColHead label="Shopify" caption="from Shopify" /></th>}
-                  {showEbay && <th className={`${thBase} w-[88px] text-right`}><ColHead label="eBay" caption="from eBay" /></th>}
                   <th className={`${thBase} w-[104px] text-right`}>
                     <SortHeader label="Total" caption="FBA + DEPO" align="right" active={sort.startsWith('stock')} dir={sort === 'stock-desc' ? 'desc' : 'asc'} onClick={() => sortBy('stock')} />
                   </th>
@@ -1453,8 +1315,6 @@ export default function InventoryDashboard() {
                     group={group}
                     fam={family.get(group.key) ?? { size: group.items.length, out: group.outCount, low: group.lowCount }}
                     open={filtering || expanded.has(group.key)}
-                    showShopify={showShopify}
-                    showEbay={showEbay}
                     onToggle={toggle}
                     onStock={applyStock}
                     onSaved={onDepoSaved}
@@ -1480,7 +1340,7 @@ export default function InventoryDashboard() {
 
         {/*
           Mobile: stacked cards rather than a horizontally scrollable table.
-          Side-scrolling hides FBA/Shopify/eBay behind a swipe most people
+          Side-scrolling hides FBA behind a swipe most people
           never try, and `overflow-x-auto` also forces overflow-y to `auto`,
           which would make the wrapper a scroll container and break the
           sticky header on the desktop table.
@@ -1493,8 +1353,6 @@ export default function InventoryDashboard() {
                 group={group}
                 fam={family.get(group.key) ?? { size: group.items.length, out: group.outCount, low: group.lowCount }}
                 open={filtering || expanded.has(group.key)}
-                showShopify={showShopify}
-                showEbay={showEbay}
                 onToggle={toggle}
                 onStock={applyStock}
                 onSaved={onDepoSaved}
@@ -1524,11 +1382,7 @@ export default function InventoryDashboard() {
         onClose={() => setShowSettings(false)}
         deductAmazon={deductAmazon}
         onDeductAmazon={saveDeduction}
-        connections={[
-          { key: 'amazon', name: 'Amazon', connected: true, lastSync: lastSync.amazon },
-          { key: 'shopify', name: 'Shopify', connected: shopifyConnected, lastSync: lastSync.shopify, installHref: '/api/shopify/install', onDisconnect: disconnectShopify },
-          { key: 'ebay', name: 'eBay', connected: ebayConnected, lastSync: lastSync.ebay, installHref: '/api/ebay/install', onDisconnect: disconnectEbay },
-        ]}
+        amazonLastSync={lastSync.amazon}
       />
 
       <UnpricedDialog
@@ -1884,42 +1738,6 @@ function Kbd({ children }: { children: React.ReactNode }) {
   return <kbd className="rounded border border-line px-1 font-sans text-[11px] text-ink-2">{children}</kbd>;
 }
 
-function ConnectCallout({ name, href, text }: { name: string; href: string; text: string }) {
-  return (
-    <div className="mb-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-dashed border-line bg-surface px-4 py-3">
-      <div>
-        <p className="text-sm font-semibold text-ink">{name} is not connected</p>
-        <p className="mt-0.5 text-sm text-ink-2">{text}</p>
-      </div>
-      <a href={href} className="rounded-md bg-kraft px-3.5 py-2 text-sm font-semibold text-kraft-ink hover:bg-kraft-strong">
-        Connect {name}
-      </a>
-    </div>
-  );
-}
-
-/**
- * An eBay quantity, marked when it is a sum across more than one listing.
- *
- * eBay treats each listing as an independent stock pool and will sell from
- * all of them, so two listings of 40 mean it is prepared to ship 80 of stock
- * that may only exist once. The number stays truthful about that exposure;
- * the marker stops it reading as a single healthy figure.
- */
-function EbayQty({ value, listings }: { value: number; listings: number }) {
-  if (listings <= 1) return <Num value={value} />;
-  return (
-    <span
-      className="inline-flex items-center gap-1 rounded bg-[color-mix(in_oklab,var(--low)_14%,transparent)] px-1.5"
-      title={`Across ${listings} separate eBay listings. eBay can sell from each independently, so it may oversell.`}
-    >
-      <span className="text-sm font-semibold text-low">{count(value)}</span>
-      <span aria-hidden className="text-[11px] text-low">⚠</span>
-      <span className="sr-only">on {listings} eBay listings</span>
-    </span>
-  );
-}
-
 /** Group-level DEPO sum, laid out to line up with the editable cells below it. */
 function DepoSum({ value }: { value: number }) {
   return (
@@ -1974,12 +1792,10 @@ function FamilyBoxes({ items }: { items: InventoryItem[] }) {
 /** A product family as a whole, before filters: size and how many SKUs are out or low. */
 type FamilyStats = { size: number; out: number; low: number };
 
-function GroupRows({ group, fam, open, showShopify, showEbay, onToggle, onStock, onSaved, onRenamed, onOpen }: {
+function GroupRows({ group, fam, open, onToggle, onStock, onSaved, onRenamed, onOpen }: {
   group: ProductGroup;
   fam: FamilyStats;
   open: boolean;
-  showShopify: boolean;
-  showEbay: boolean;
   onToggle: (key: string) => void;
   onStock: (sku: string, next: number) => void;
   onSaved: (save: DepoSave) => void;
@@ -2046,12 +1862,6 @@ function GroupRows({ group, fam, open, showShopify, showEbay, onToggle, onStock,
             ? <DepoSum value={group.shop} />
             : <StockAdjuster sku={only.sku} label={displayName(group.name)} value={only.shop_stock || 0} onChange={onStock} onSaved={onSaved} />}
         </td>
-        {showShopify && <td className={`${td} text-right`}><Num value={group.shopify} /></td>}
-        {showEbay && (
-          <td className={`${td} text-right`}>
-            <EbayQty value={group.ebay} listings={group.ebayDuplicates > 0 ? 2 : 1} />
-          </td>
-        )}
         <td className={`${td} text-right`}><TotalCell total={group.total} threshold={group.threshold} strong /></td>
         <td className={`${td} pr-4`}><StatusPill status={group.status} /></td>
       </tr>
@@ -2091,12 +1901,6 @@ function GroupRows({ group, fam, open, showShopify, showEbay, onToggle, onStock,
                 onSaved={onSaved}
               />
             </td>
-            {showShopify && <td className={`${td} text-right`}><Num value={item.shopify_quantity || 0} /></td>}
-            {showEbay && (
-              <td className={`${td} text-right`}>
-                <EbayQty value={item.ebay_quantity || 0} listings={item.ebay_listing_count || 0} />
-              </td>
-            )}
             <td className={`${td} text-right`}><TotalCell total={total} threshold={thresholdOf(item)} /></td>
             <td className={`${td} pr-4`}><StatusPill status={itemStatus(item)} /></td>
           </tr>
@@ -2118,25 +1922,19 @@ function Chip({ tone, children }: { tone: 'out' | 'low'; children: React.ReactNo
  * The per-channel stock figures, laid out for a narrow screen.
  *
  * On mobile these numbers previously had nowhere to live — the desktop table
- * is hidden below `md`, so FBA, Shopify and eBay were only reachable by
+ * is hidden below `md`, so FBA was only reachable by
  * rotating the phone. Each figure gets its own labelled cell here, sized to
- * stay on one line in iPhone portrait even with four channels shown.
+ * stay on one line in iPhone portrait even with every channel shown.
  */
-function MetricStrip({ fba, inbound, shop, shopify, ebay, showShopify, showEbay }: {
+function MetricStrip({ fba, inbound, shop }: {
   fba: number;
   inbound: number;
   shop: number;
-  shopify: number;
-  ebay: number;
-  showShopify: boolean;
-  showEbay: boolean;
 }) {
   const cells: Array<{ label: string; value: number; depo?: boolean; note?: string }> = [
     { label: 'FBA', value: fba, note: inbound > 0 ? `${count(inbound)} in` : undefined },
     { label: 'DEPO', value: shop, depo: true },
   ];
-  if (showShopify) cells.push({ label: 'Shopify', value: shopify });
-  if (showEbay) cells.push({ label: 'eBay', value: ebay });
 
   return (
     <div
@@ -2158,12 +1956,10 @@ function MetricStrip({ fba, inbound, shop, shopify, ebay, showShopify, showEbay 
   );
 }
 
-function MobileCard({ group, fam, open, showShopify, showEbay, onToggle, onStock, onSaved, onOpen }: {
+function MobileCard({ group, fam, open, onToggle, onStock, onSaved, onOpen }: {
   group: ProductGroup;
   fam: FamilyStats;
   open: boolean;
-  showShopify: boolean;
-  showEbay: boolean;
   onToggle: (key: string) => void;
   onStock: (sku: string, next: number) => void;
   onSaved: (save: DepoSave) => void;
@@ -2205,10 +2001,6 @@ function MobileCard({ group, fam, open, showShopify, showEbay, onToggle, onStock
         fba={group.fba}
         inbound={group.items.reduce((n, i) => n + (i.fba_inbound || 0), 0)}
         shop={group.shop}
-        shopify={group.shopify}
-        ebay={group.ebay}
-        showShopify={showShopify}
-        showEbay={showEbay}
       />
 
       {!family ? (
@@ -2240,8 +2032,6 @@ function MobileCard({ group, fam, open, showShopify, showEbay, onToggle, onStock
                     FBA <MobileFig value={item.fba_quantity || 0} />
                     {item.fba_inbound > 0 && <span className="ml-1 font-semibold text-transfer">{count(item.fba_inbound)} in</span>}
                   </span>
-                  {showShopify && <span>Shopify <MobileFig value={item.shopify_quantity || 0} /></span>}
-                  {showEbay && <span>eBay <MobileFig value={item.ebay_quantity || 0} /></span>}
                 </p>
                 <div className="mt-2.5">
                   <StockAdjuster

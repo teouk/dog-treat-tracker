@@ -227,7 +227,7 @@ export async function GET(
                it.before_qty, it.after_qty, s.ok, it.id
         FROM sync_run_items it
         JOIN sync_runs s ON s.id = it.run_id
-        WHERE it.sku = ${sku}
+        WHERE it.sku = ${sku} AND s.channel = 'amazon'
       ) e
       ORDER BY e.at DESC, e.seq DESC
       LIMIT 15

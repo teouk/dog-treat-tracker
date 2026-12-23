@@ -1,23 +1,19 @@
 export const dynamic = 'force-dynamic';
 import { NextRequest, NextResponse } from 'next/server';
 import { createAmazonStockHandler } from '@/lib/channel-handlers/amazon-stock';
-import { createShopifyHandler } from '@/lib/channel-handlers/shopify';
-import { createEbayHandler } from '@/lib/channel-handlers/ebay';
 import { runFullSheetSync, type SheetSyncOutcome } from '@/lib/sheets/sync';
 
 export const maxDuration = 60;
 
-// The same handlers the buttons use, so History records these runs exactly as
+// The same handler the button uses, so History records these runs exactly as
 // before ("Nightly Amazon stock sync"). Built without their own background
-// sheet sync: this route writes the sheet once, after every channel.
+// sheet sync: this route writes the sheet once, after Amazon.
 const amazonStock = createAmazonStockHandler({ sheetSync: false });
-const shopify = createShopifyHandler({ sheetSync: false });
-const ebay = createEbayHandler({ sheetSync: false });
 
-type Step = { ok: boolean; skipped?: boolean; status: number; elapsedMs: number; summary: Record<string, unknown> };
+type Step = { ok: boolean; status: number; elapsedMs: number; summary: Record<string, unknown> };
 
 async function runStep(fn: () => Promise<Response>, pick: string[]): Promise<Step> {
-  // Timed per step: four steps share this route's time limit, so the log
+  // Timed per step: both steps share this route's time limit, so the log
   // should say which one is slow before the limit is ever reached.
   const started = Date.now();
   try {
@@ -35,8 +31,8 @@ async function runStep(fn: () => Promise<Response>, pick: string[]): Promise<Ste
 }
 
 /**
- * The 08:00 job (vercel.json): Amazon FBA stock, then Shopify, then eBay, then
- * one full Google Sheets reconciliation that sees all three.
+ * The 08:00 job (vercel.json): Amazon FBA stock, then one full Google
+ * Sheets reconciliation that sees the result.
  *
  * A failing step does not stop the later ones — the sheet should still carry
  * whatever the database now holds — but any failure turns the whole response
@@ -51,29 +47,22 @@ export async function GET(request: NextRequest) {
   const started = Date.now();
   const amazon = await runStep(() => amazonStock(request), ['updated', 'failedBatches']);
 
-  const shop = await runStep(() => shopify(request), ['upserted', 'grouped', 'unitsDeducted']);
-  // Not connected is a setup state, not a failed sync.
-  if (!shop.ok && shop.summary.error === 'Shopify not connected') shop.skipped = true;
-
-  const ebayStep = await runStep(() => ebay(request), ['matched', 'listingsReturned', 'unmatchedCount']);
-  if (!ebayStep.ok && ebayStep.summary.error === 'NOT_CONNECTED') ebayStep.skipped = true;
-
   const sheetStarted = Date.now();
   const sheet: SheetSyncOutcome = await runFullSheetSync({ trigger: 'cron', actor: 'cron' });
   const sheetMs = Date.now() - sheetStarted;
 
   const failed =
-    !amazon.ok || (!shop.ok && !shop.skipped) || (!ebayStep.ok && !ebayStep.skipped) || sheet.status === 'failed';
-  const timings = { amazon: amazon.elapsedMs, shopify: shop.elapsedMs, ebay: ebayStep.elapsedMs, sheet: sheetMs };
+    !amazon.ok || sheet.status === 'failed';
+  const timings = { amazon: amazon.elapsedMs, sheet: sheetMs };
   if (failed) {
     console.error('[cron/daily] a step failed:', JSON.stringify({
-      amazon: amazon.ok, shopify: shop.ok || shop.skipped, ebay: ebayStep.ok || ebayStep.skipped, sheet: sheet.status,
+      amazon: amazon.ok, sheet: sheet.status,
     }));
   }
   console.log('[cron/daily] step timings (ms):', JSON.stringify(timings));
 
   return NextResponse.json(
-    { ok: !failed, amazon, shopify: shop, ebay: ebayStep, sheet, timings, elapsedMs: Date.now() - started },
+    { ok: !failed, amazon, sheet, timings, elapsedMs: Date.now() - started },
     { status: failed ? 502 : 200 },
   );
 }

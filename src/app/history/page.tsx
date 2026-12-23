@@ -20,7 +20,7 @@ const TYPES: Array<{ key: TypeFilter; label: string }> = [
   { key: 'delivery', label: 'Deliveries' },
   { key: 'transfer', label: 'Transfers' },
   { key: 'manual', label: 'Manual edits' },
-  { key: 'sync', label: 'Channel syncs' },
+  { key: 'sync', label: 'Amazon syncs' },
 ];
 
 /** Start of the window, in the browser's own day. */
@@ -49,7 +49,7 @@ function TypeBadge({ entry }: { entry: HistoryEntry }) {
     case 'manual':
       return <span className={`${base} bg-raised text-ink-2 shadow-[inset_0_0_0_1px_var(--line)]`}><IconPencil size={13} />Manual edit</span>;
     case 'sync':
-      return <span className={`${base} bg-[color-mix(in_oklab,var(--sync)_14%,transparent)] text-sync`}><IconRefresh size={13} />Channel sync</span>;
+      return <span className={`${base} bg-[color-mix(in_oklab,var(--sync)_14%,transparent)] text-sync`}><IconRefresh size={13} />Amazon sync</span>;
   }
 }
 
@@ -238,7 +238,7 @@ export default function HistoryPage() {
           <div>
             <h1 className="type-wide text-2xl font-semibold tracking-tight text-ink">Stock history</h1>
             <p className="mt-1 text-sm text-ink-2">
-              Every change to DEPO, FBA, Shopify and eBay stock, newest first.
+              Every change to DEPO and FBA stock, newest first.
             </p>
           </div>
         </div>

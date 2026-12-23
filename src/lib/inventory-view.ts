@@ -3,10 +3,6 @@ export type InventoryItem = {
   product_name: string | null;
   fba_quantity: number;
   shop_stock: number;
-  shopify_quantity: number;
-  ebay_quantity: number;
-  /** Number of eBay listings carrying this SKU; above 1 the quantity is a sum. */
-  ebay_listing_count: number;
   /**
    * Units on their way to an Amazon fulfilment centre. Already counted in
    * `fba_quantity` (Amazon's totalQuantity), never added on top of it.
@@ -23,18 +19,14 @@ export type InventoryItem = {
   /** Alert level for this SKU; null means LOW_STOCK_THRESHOLD. */
   low_stock_threshold: number | null;
   on_amazon: boolean;
-  on_shopify: boolean;
-  on_ebay: boolean;
   last_sync_at: string | null;
-  shopify_synced_at: string | null;
-  ebay_synced_at: string | null;
   variant_label: string | null;
   group_key: string;
   group_name: string;
   group_name_is_override: boolean;
 };
 
-export type Channel = 'all' | 'amazon' | 'shopify' | 'ebay';
+export type Channel = 'all' | 'amazon';
 export type StatusFilter = 'all' | 'in' | 'low' | 'out';
 export type Status = 'in' | 'low' | 'out';
 
@@ -77,9 +69,9 @@ export function stockValue(item: InventoryItem): { depo: number; fba: number } {
  * Stock the business actually owns for a SKU: shop floor plus what Amazon
  * holds in its fulfilment centres.
  *
- * Shopify and eBay are deliberately excluded. Both are shop-front figures
- * for units fulfilled out of the same physical shop stock, so adding either
- * would count those units a second time. FBM was removed from the model
+ * Shopify and eBay are not carried at all: they are shop-front figures for
+ * packs made up from bulk to order, so they never described units on a shelf.
+ * FBM was removed from the model
  * entirely for the same reason — merchant-fulfilled Amazon orders also ship
  * from the shop, so its quantity was never stock in its own right.
  *
@@ -98,10 +90,6 @@ export type ProductGroup = {
   items: InventoryItem[];
   fba: number;
   shop: number;
-  shopify: number;
-  ebay: number;
-  /** Variants in this group whose eBay stock spans more than one listing. */
-  ebayDuplicates: number;
   total: number;
   status: Status;
   /** The alert level `status` was judged against. */
@@ -128,15 +116,11 @@ export function buildGroups(items: InventoryItem[]): ProductGroup[] {
 
   const groups: ProductGroup[] = [];
   for (const [key, groupItems] of byKey) {
-    let fba = 0, shop = 0, shopify = 0, ebay = 0, ebayDuplicates = 0, lowCount = 0, outCount = 0;
+    let fba = 0, shop = 0, lowCount = 0, outCount = 0;
 
     for (const item of groupItems) {
       fba += item.fba_quantity || 0;
       shop += item.shop_stock || 0;
-      // Carried for display only — never added into `total`.
-      shopify += item.shopify_quantity || 0;
-      ebay += item.ebay_quantity || 0;
-      if ((item.ebay_listing_count || 0) > 1) ebayDuplicates++;
       const s = itemStatus(item);
       if (s === 'out') outCount++;
       else if (s === 'low') lowCount++;
@@ -155,7 +139,7 @@ export function buildGroups(items: InventoryItem[]): ProductGroup[] {
       name: sorted[0]?.group_name || key,
       nameIsOverride: sorted[0]?.group_name_is_override ?? false,
       items: sorted,
-      fba, shop, shopify, ebay, ebayDuplicates, total,
+      fba, shop, total,
       status: statusOf(total, threshold),
       threshold,
       lowCount,

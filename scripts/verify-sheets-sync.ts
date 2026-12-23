@@ -54,8 +54,8 @@ function grid(header: CellValue[], specs: RowSpec[], order: 'local' | 'spec' = '
   return out;
 }
 
-function inv(sku: string, depo: number, shopify: number, fba: number, fnsku: string | null = null): InventoryRecord {
-  return { sku, fnsku, name: sku, shop_stock: depo, shopify_quantity: shopify, fba_quantity: fba };
+function inv(sku: string, depo: number, _shopify: number, fba: number, fnsku: string | null = null): InventoryRecord {
+  return { sku, fnsku, name: sku, shop_stock: depo, fba_quantity: fba };
 }
 
 async function main() {
@@ -234,7 +234,7 @@ async function main() {
   check('row 16: formula in G is skipped and reported',
     !at('G16') && plan.formulaSkipped.some(f => f.rowNumber === 16 && f.column === 'G'));
   check('row 115: "six" corrected to 6', at('G115')?.to === 6);
-  check('every write is in G, H or I', plan.writes.every(w => /!'?[GHI]\d+$/.test(w.range)));
+  check('every write is in G or I, never H', plan.writes.every(w => /!'?[GI]\d+$/.test(w.range)));
   check('only matched rows are written', plan.writes.every(w => m.matched.some(x => x.rowNumber === w.rowNumber)));
   console.log(`        ${plan.writes.length} cells in ${plan.rowsChanged} rows: ${plan.writes.map(w => w.range.split('!')[1]).join(' ')}`);
 
@@ -243,11 +243,12 @@ async function main() {
 
   const matchedSet = new Set(m.matched.map(x => x.rowNumber));
   check('the real plan passes the guard', !throws(() => assertSafeStockWrites(plan.writes, TAB, matchedSet)));
-  const w = (range: string, rowNumber: number, column: 'G' | 'H' | 'I', to = 1): CellWrite =>
+  const w = (range: string, rowNumber: number, column: 'G' | 'I', to = 1): CellWrite =>
     ({ range, rowNumber, column, field: 'depot', appSku: 'GLS-A', from: null, to });
   const rejects = (label: string, writes: CellWrite[]) =>
     check(label, throws(() => assertSafeStockWrites(writes, TAB, new Set([...matchedSet, 1, 121])), UnsafeWriteError));
   rejects('column F is rejected', [w(`'${TAB}'!F2`, 2, 'G')]);
+  rejects('column H (Shopify) is rejected', [w(`'${TAB}'!H2`, 2, 'G')]);
   rejects('column J is rejected', [w(`'${TAB}'!J2`, 2, 'G')]);
   rejects('a range is rejected', [w(`'${TAB}'!G2:G3`, 2, 'G')]);
   rejects('row 1 (headers) is rejected', [w(`'${TAB}'!G1`, 1, 'G')]);

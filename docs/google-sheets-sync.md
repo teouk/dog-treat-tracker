@@ -7,10 +7,10 @@ It replaces the daily SellerBoard CSV upload and the legacy Apps Script.
 | Column | Header | Written from |
 |---|---|---|
 | **G** | Depot On Hand | `inventory.shop_stock` (DEPO) |
-| **H** | Shopify Qty | `inventory.shopify_quantity` |
 | **I** | Amazon_Qty_UK | `inventory.fba_quantity` (Amazon `totalQuantity`) |
 
-Nothing else in `Glorious_Stok` is ever written. The master workbook is never
+Column H (Shopify Qty) is left alone since Shopify was removed from the app;
+keep the column so G and I stay in place. Nothing else in `Glorious_Stok` is ever written. The master workbook is never
 touched.
 
 ## Safety guarantees
@@ -25,11 +25,11 @@ touched.
   `valueInputOption=RAW`, and only for cells whose value actually differs. The
   only tab the sync ever clears is `Sync_Audit`, and the stock tab can never be
   configured with that name.
-- **Header check before every write.** G1/H1/I1 must read *Depot On Hand*,
-  *Shopify Qty* and *Amazon_Qty_UK* (or their known aliases). The Item, FNSKU
+- **Header check before every write.** G1 and I1 must read *Depot On Hand*
+  and *Amazon_Qty_UK* (or their known aliases). The Item, FNSKU
   and product columns are found by header within B–F. If anything is off, the
   sync refuses, logs the reason and writes nothing.
-- **Formulas are never overwritten.** A G/H/I cell holding a formula is
+- **Formulas are never overwritten.** A G or I cell holding a formula is
   skipped and listed in Sync_Audit.
 - **Database first.** Sheet writes run after the database change is committed,
   in `after()`. A Google failure never fails, delays or rolls back a DEPO edit,
@@ -74,9 +74,9 @@ stronger match wins (pin > SKU > alias > FNSKU). On a tie, neither is written.
 |---|---|
 | DEPO edit (`PATCH /api/inventory/[sku]`) | SKU queued → flushed after ~1.5 s debounce. Bursts (counting down a column with Enter) coalesce into a few writes. |
 | Receive delivery (`POST /api/receipts`) | Received SKUs queued → same flush |
-| Amazon stock / Amazon full / Shopify / eBay sync buttons | One full sync after the channel sync finishes |
-| **Sync all** in the app | Amazon stock → Shopify → eBay, each called with `?sheet=skip` so none schedules its own sheet sync, then **exactly one** full sheet sync, awaited |
-| 08:00 UTC cron (`/api/cron/daily`) | Amazon stock → Shopify → eBay (skipped when not connected) → **exactly one** full sheet sync, awaited |
+| Amazon stock / Amazon full sync buttons | One full sync after the channel sync finishes |
+| **Sync all** in the app | Amazon stock, called with `?sheet=skip` so it does not schedule its own sheet sync, then **exactly one** full sheet sync, awaited |
+| 08:00 UTC cron (`/api/cron/daily`) | Amazon stock → **exactly one** full sheet sync, awaited |
 | **Sync Google Sheet** (Sync all menu) | Full sync, awaited, with a summary |
 
 Rate limits: each cycle is 1 read and at most 1 write (plus the audit on full
@@ -262,7 +262,7 @@ That is the same idempotent step every deploy runs, and it changes no data.
 - `src/lib/sheets/`: config, auth (RS256 JWT via `node:crypto`; no
   `googleapis` dependency), REST client, matching and write guard, queue and
   lease, sync cycles, audit, route hooks
-- `src/lib/channel-handlers/`: Amazon stock and Shopify handlers shared by
+- `src/lib/channel-handlers/`: Amazon stock handler shared by
   their routes and the daily cron
 - `src/app/api/sheets/{sync,status}`, `src/app/api/cron/daily`
 - `scripts/verify-sheets-sync.ts`, `scripts/sheets-dry-run.ts`, `scripts/sheets-aliases.ts`

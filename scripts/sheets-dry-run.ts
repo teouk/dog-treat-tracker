@@ -74,7 +74,7 @@ async function main() {
   if (match.unlisted.length) {
     console.log('\nStocked app SKUs not in the sheet:');
     for (const r of match.unlisted) {
-      console.log(`  ${r.sku.padEnd(30)} DEPO ${r.shop_stock}  FBA ${r.fba_quantity}  Shopify ${r.shopify_quantity}`);
+      console.log(`  ${r.sku.padEnd(30)} DEPO ${r.shop_stock}  FBA ${r.fba_quantity}`);
     }
   }
   if (match.outsideValuation.length) {

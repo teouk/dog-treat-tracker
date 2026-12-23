@@ -56,7 +56,7 @@ export default function SkuDrawer({ item, status, onClose, onMetaSaved }: Props)
       .then(d => { if (!cancelled) { setDetail(d); setLoadError(''); } })
       .catch(e => { if (!cancelled) setLoadError(e instanceof Error ? e.message : 'The activity did not load'); });
     return () => { cancelled = true; };
-  }, [item.sku, item.shop_stock, item.fba_quantity, item.shopify_quantity, item.ebay_quantity]);
+  }, [item.sku, item.shop_stock, item.fba_quantity]);
 
   const name = displayName(item.group_name);
   const total = totalStock(item);
@@ -125,13 +125,6 @@ export default function SkuDrawer({ item, status, onClose, onMetaSaved }: Props)
                 <span className="text-ink-3">No unit cost yet, so no stock value.</span>
               )}
             </p>
-            {(item.on_shopify || item.on_ebay) && (
-              <p className="mt-1 text-xs text-ink-3">
-                Listed
-                {item.on_shopify && <> · Shopify {count(item.shopify_quantity || 0)}</>}
-                {item.on_ebay && <> · eBay {count(item.ebay_quantity || 0)}</>}
-              </p>
-            )}
           </section>
 
           <section aria-labelledby="sku-fba-title" className="border-b border-line-soft px-5 py-4">
