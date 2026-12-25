@@ -200,6 +200,19 @@ export default function InventoryDashboard() {
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [showReceive, setShowReceive] = useState(false);
   const [showSales, setShowSales] = useState(false);
+  const [salesResult, setSalesResult] = useState<string | null>(null);
+
+  // Back from eBay or Etsy after connecting: show how it went, in Sales.
+  useEffect(() => {
+    const result = new URLSearchParams(window.location.search).get('sales');
+    if (!result) return;
+    const t = setTimeout(() => {
+      window.history.replaceState(null, '', window.location.pathname);
+      setSalesResult(result);
+      setShowSales(true);
+    }, 0);
+    return () => clearTimeout(t);
+  }, []);
   const [showSettings, setShowSettings] = useState(false);
   const [deductAmazon, setDeductAmazon] = useState(true);
   const [sheetStatus, setSheetStatus] = useState<SheetStatus | null>(null);
@@ -1427,7 +1440,8 @@ export default function InventoryDashboard() {
 
       {showSales && (
         <SalesDialog
-          onClose={() => setShowSales(false)}
+          result={salesResult}
+          onClose={() => { setShowSales(false); setSalesResult(null); }}
           onChanged={message => {
             void fetchInventory();
             refreshSheetStatusSoon();

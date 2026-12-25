@@ -4,10 +4,12 @@ import Dialog from '@/components/Dialog';
 import { IconAlert, IconUndo, Spinner } from '@/components/Icons';
 import { displayName } from '@/lib/product-name';
 import { actorName, count, formatWhen, plural } from '@/lib/format';
-import type { SaleGroup, SalesResponse } from '@/lib/sales/plan';
+import { CHANNEL_NAME, type SaleGroup, type SalesResponse, type ShopStatus } from '@/lib/sales/plan';
 
 type Row = { on: boolean; quantity: string };
 type Props = {
+  /** How a visit to eBay or Etsy to allow access ended, e.g. "ebay-connected". */
+  result?: string | null;
   onClose: () => void;
   /** Called after DEPO changed, with a line to show. */
   onChanged: (message: string) => void;
@@ -19,12 +21,54 @@ const quantityOf = (g: SaleGroup, r: Row | undefined) => {
   return /^\d{1,6}$/.test(raw) ? Number(raw) : null;
 };
 
+const RESULTS: Record<string, string> = {
+  connected: 'is connected. Its orders from now on appear here.',
+  declined: 'was not connected, because access was not allowed.',
+  expired: 'was not connected: the sign-in took too long. Press Connect again.',
+  failed: 'was not connected. Press Connect to try again.',
+  setup: 'is not set up on the server yet.',
+};
+
+function resultMessage(result: string | null | undefined) {
+  const m = result?.match(/^(ebay|etsy)-(\w+)$/);
+  const text = m && RESULTS[m[2]];
+  return text ? { ok: m[2] === 'connected', text: `${CHANNEL_NAME[m[1] as 'ebay' | 'etsy']} ${text}` } : null;
+}
+
+/** Where each shop stands, and the way to connect one that isn't. */
+function Shops({ shops }: { shops: ShopStatus[] }) {
+  return (
+    <ul className="flex flex-wrap gap-x-5 gap-y-2 border-b border-line-soft px-5 py-3 text-xs text-ink-2">
+      {shops.map(s => (
+        <li key={s.channel} className={`flex items-center gap-2 ${s.error ? 'basis-full' : ''}`}>
+          <span aria-hidden className={`h-2 w-2 shrink-0 rounded-full ${s.state === 'ok' ? 'bg-ok' : s.error ? 'bg-out' : 'bg-ink-3'}`} />
+          <span className="font-semibold text-ink">{CHANNEL_NAME[s.channel]}</span>
+          <span className={s.error ? 'font-medium text-out' : ''}>
+            {s.state === 'ok' ? `since ${formatWhen(new Date(s.since!))}`
+              : s.error ?? (s.state === 'setup' ? 'not set up yet' : 'not connected')}
+          </span>
+          {s.state === 'connect' && (
+            // A plain link: the route sends the browser on to the shop's own site.
+            <a href={`/api/${s.channel}/install`} className="rounded-md border border-line px-2 py-1 font-semibold text-ink transition-colors hover:border-kraft">
+              Connect
+            </a>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** "#1042 ×2" with its shop, since order numbers alone don't say where to look. */
+const orderLabel = (l: { channel: ShopStatus['channel']; order: string; quantity: number }) =>
+  `${CHANNEL_NAME[l.channel]} ${l.order}${l.quantity > 1 ? ` ×${l.quantity}` : ''}`;
+
 /**
- * What the shop sold and DEPO does not know about yet. Nothing comes off until
+ * What the shops sold and DEPO does not know about yet. Nothing comes off until
  * Confirm; a product made up from bulk is unticked, which clears its orders
  * from the list and leaves its DEPO figure alone.
  */
-export default function SalesDialog({ onClose, onChanged }: Props) {
+export default function SalesDialog({ result, onClose, onChanged }: Props) {
   const [data, setData] = useState<SalesResponse | null>(null);
   const [rows, setRows] = useState<Record<string, Row>>({});
   const [dismiss, setDismiss] = useState<Set<string>>(new Set());
@@ -48,7 +92,9 @@ export default function SalesDialog({ onClose, onChanged }: Props) {
   const unmatched = data?.unmatched ?? [];
   const invalid = groups.some(g => quantityOf(g, rows[g.sku]) === null);
   const units = groups.reduce((n, g) => n + (quantityOf(g, rows[g.sku]) ?? 0), 0);
-  const orders = new Set(groups.flatMap(g => g.lines.map(l => l.order))).size;
+  const orders = new Set(groups.flatMap(g => g.lines.map(l => `${l.channel} ${l.order}`))).size;
+  const outcome = resultMessage(result);
+  const connected = !!data?.shops.some(s => s.state === 'ok');
   const nothing = groups.length === 0 && dismiss.size === 0;
 
   function edit(g: SaleGroup, change: Partial<Row>) {
@@ -97,8 +143,8 @@ export default function SalesDialog({ onClose, onChanged }: Props) {
       onClose={onClose}
       locked={!!busy}
       title="Shop sales"
-      description="Shopify orders not yet taken off DEPO. Untick anything made up from bulk."
-      footer={data?.connected && (
+      description="Shop orders not yet taken off DEPO. Untick anything made up from bulk."
+      footer={connected && (
         <div className="flex flex-wrap items-center justify-between gap-3">
           <p className="text-sm text-ink-2" aria-live="polite">
             {nothing ? 'Nothing to confirm' : <><span className="font-semibold text-ink">{plural(units, 'unit')}</span> off DEPO · {plural(orders, 'order')}</>}
@@ -123,14 +169,22 @@ export default function SalesDialog({ onClose, onChanged }: Props) {
       )}
 
       {!data && !error && (
-        <p className="flex items-center justify-center gap-2 px-5 py-14 text-sm text-ink-2"><Spinner /> Reading Shopify orders…</p>
+        <p className="flex items-center justify-center gap-2 px-5 py-14 text-sm text-ink-2"><Spinner /> Reading shop orders…</p>
       )}
 
-      {data && !data.connected && <p className="px-5 py-14 text-center text-sm text-ink-2">Shopify is not connected.</p>}
+      {outcome && (
+        <p role="status" className={`mx-5 mt-4 rounded-md border px-3 py-2 text-sm font-medium text-ink ${
+          outcome.ok ? 'border-[color-mix(in_oklab,var(--ok)_45%,var(--line))]' : 'border-[color-mix(in_oklab,var(--out)_45%,var(--line))]'
+        }`}>
+          {outcome.text}
+        </p>
+      )}
 
-      {data?.connected && groups.length === 0 && unmatched.length === 0 && (
+      {data && <Shops shops={data.shops} />}
+
+      {connected && groups.length === 0 && unmatched.length === 0 && (
         <p className="px-5 py-14 text-center text-sm text-ink-2">
-          All caught up. New orders since {formatWhen(new Date(data.since))} appear here.
+          All caught up. New orders appear here.
         </p>
       )}
 
@@ -155,7 +209,7 @@ export default function SalesDialog({ onClose, onChanged }: Props) {
                       {name}{g.variant && <span className="font-medium text-ink-2"> · {g.variant}</span>}
                     </span>
                     <span className="mt-0.5 block text-xs text-ink-2">
-                      <span className="code">{g.sku}</span> · {g.lines.map(l => (l.quantity > 1 ? `${l.order} ×${l.quantity}` : l.order)).join(', ')}
+                      <span className="code">{g.sku}</span> · {g.lines.map(orderLabel).join(', ')}
                     </span>
                     {on && g.editedAt && (
                       <span className="mt-1 flex items-start gap-1.5 text-xs font-medium text-low">
@@ -209,7 +263,7 @@ export default function SalesDialog({ onClose, onChanged }: Props) {
                   />
                   <span className="min-w-0">
                     {l.title} <span className="font-semibold">×{count(l.quantity)}</span>
-                    <span className="block text-xs text-ink-2"><span className="code">{l.sku || 'No SKU'}</span> · {l.order}</span>
+                    <span className="block text-xs text-ink-2"><span className="code">{l.sku || 'No SKU'}</span> · {CHANNEL_NAME[l.channel]} {l.order}</span>
                   </span>
                 </label>
               </li>

@@ -19,5 +19,5 @@ export async function POST(request: NextRequest) {
   const result = await undoSales(body.id, actor);
   if (!result.undone) return NextResponse.json({ error: 'That confirmation was already undone' }, { status: 409 });
   await queueSheetWrite(result.skus, 'sales-undo', actor);
-  return NextResponse.json({ success: true, units: result.units, workbook: await syncWorkbookAfterStockChange('Undo Shopify sales', actor) });
+  return NextResponse.json({ success: true, units: result.units, workbook: await syncWorkbookAfterStockChange('Undo shop sales', actor) });
 }

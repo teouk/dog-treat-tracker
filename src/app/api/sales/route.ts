@@ -3,16 +3,14 @@ import { auth } from '@/auth';
 import { ensureSchema } from '@/lib/migrate';
 import { queueSheetWrite } from '@/lib/sheets/hooks';
 import { syncWorkbookAfterStockChange } from '@/lib/workbook/auto-sync';
-import { getShopifyToken, ShopifyError } from '@/lib/sales/shopify';
-import { AlreadyConfirmed, confirmSales, lastBatch, openShopifySales } from '@/lib/sales/store';
-import { planConfirm, type SalesResponse } from '@/lib/sales/plan';
+import { AlreadyConfirmed, confirmSales, lastBatch, openSales } from '@/lib/sales/store';
+import { CHANNELS, planConfirm, type SalesResponse } from '@/lib/sales/plan';
 
 export const dynamic = 'force-dynamic';
 // Leaves room for the Google Sheet write that runs after the response.
 export const maxDuration = 60;
 
 function failure(e: unknown) {
-  if (e instanceof ShopifyError) return NextResponse.json({ error: e.message }, { status: 502 });
   if (e instanceof AlreadyConfirmed) {
     return NextResponse.json(
       { error: 'Someone else just confirmed some of these orders. Nothing was deducted twice; the list has been refreshed.', stale: true },
@@ -29,12 +27,8 @@ export async function GET() {
   if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   try {
     await ensureSchema();
-    const [token, last] = await Promise.all([getShopifyToken(), lastBatch()]);
-    if (!token) {
-      return NextResponse.json({ connected: false, since: '', groups: [], unmatched: [], last } satisfies SalesResponse);
-    }
-    const { since, groups, unmatched } = await openShopifySales(token);
-    return NextResponse.json({ connected: true, since, groups, unmatched, last } satisfies SalesResponse);
+    const [{ shops, groups, unmatched }, last] = await Promise.all([openSales(), lastBatch()]);
+    return NextResponse.json({ shops, groups, unmatched, last } satisfies SalesResponse);
   } catch (e) {
     return failure(e);
   }
@@ -54,13 +48,18 @@ export async function POST(request: NextRequest) {
 
   try {
     await ensureSchema();
-    const token = await getShopifyToken();
-    if (!token) return NextResponse.json({ error: 'Shopify is not connected' }, { status: 400 });
-
-    const open = await openShopifySales(token);
+    const lineIds = strings(body.lineIds);
+    const dismiss = strings(body.dismiss);
+    // Only the shops on this list are asked, so another being down cannot block it.
+    const channels = CHANNELS.filter(c => [...lineIds, ...dismiss].some(id => id.startsWith(`${c}:`)));
+    const open = await openSales(channels);
+    const down = open.shops.find(s => s.state !== 'ok');
+    if (down) {
+      return NextResponse.json({ error: `${down.error ?? 'A shop is no longer connected.'} DEPO was not changed.` }, { status: 502 });
+    }
     const plan = planConfirm({
-      lineIds: strings(body.lineIds),
-      dismiss: strings(body.dismiss),
+      lineIds,
+      dismiss,
       deduct: Array.isArray(body.deduct)
         ? body.deduct.map((d: { sku?: unknown; quantity?: unknown }) => ({ sku: String(d?.sku ?? ''), quantity: Number(d?.quantity) }))
         : [],
@@ -72,7 +71,7 @@ export async function POST(request: NextRequest) {
     await queueSheetWrite(plan.deduct.map(d => d.sku), 'sales', actor);
     return NextResponse.json({
       success: true, ...result, skus: plan.deduct.length,
-      workbook: await syncWorkbookAfterStockChange('Shopify sales', actor),
+      workbook: await syncWorkbookAfterStockChange('Shop sales', actor),
     });
   } catch (e) {
     return failure(e);

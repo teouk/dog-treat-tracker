@@ -3,8 +3,14 @@
  * tested offline (scripts/verify-sales.ts).
  */
 
+export const CHANNELS = ['shopify', 'ebay', 'etsy'] as const;
+export type Channel = (typeof CHANNELS)[number];
+export const CHANNEL_NAME: Record<Channel, string> = { shopify: 'Shopify', ebay: 'eBay', etsy: 'Etsy' };
+
 /** One product line of one order: the unit that is handled exactly once. */
 export type SaleLine = {
+  channel: Channel;
+  /** "ebay:123": shops number their lines independently, so the shop is part of it. */
   lineId: string;
   orderId: string;
   /** The number the shop shows, e.g. "#1042". */
@@ -21,7 +27,7 @@ export type SaleGroup = {
   variant: string | null;
   depo: number;
   sold: number;
-  lines: Array<Pick<SaleLine, 'lineId' | 'order' | 'quantity' | 'orderedAt'>>;
+  lines: Array<Pick<SaleLine, 'channel' | 'lineId' | 'order' | 'quantity' | 'orderedAt'>>;
   /**
    * Set when DEPO was typed in after one of these orders came in. If that was
    * a shelf count, the packs may already be missing from it.
@@ -29,9 +35,16 @@ export type SaleGroup = {
   editedAt: string | null;
 };
 
+export type ShopStatus = {
+  channel: Channel;
+  /** setup: no keys on the server. connect: needs someone to allow access. */
+  state: 'ok' | 'setup' | 'connect' | 'error';
+  error?: string;
+  since?: string;
+};
+
 export type SalesResponse = {
-  connected: boolean;
-  since: string;
+  shops: ShopStatus[];
   groups: SaleGroup[];
   /** Lines whose SKU is not in the app. Never deducted, never guessed at. */
   unmatched: SaleLine[];
@@ -64,8 +77,9 @@ export function linesFromShopify(orders: unknown[]): SaleLine[] {
       const quantity = Number(l.current_quantity ?? l.quantity);
       if (!Number.isInteger(quantity) || quantity <= 0) continue;
       out.push({
-        lineId: String(l.id),
-        orderId: String(o.id),
+        channel: 'shopify',
+        lineId: `shopify:${l.id}`,
+        orderId: `shopify:${o.id}`,
         order: text(o.name) || String(o.id),
         sku: text(l.sku),
         title: [text(l.title), text(l.variant_title)].filter(Boolean).join(' · ') || 'Untitled product',
@@ -75,6 +89,75 @@ export function linesFromShopify(orders: unknown[]): SaleLine[] {
     }
   }
   return out;
+}
+
+/**
+ * eBay leaves unpaid orders out until they are paid. A cancellation still
+ * being decided is held back: if it is refused, the order returns to the list.
+ */
+export function linesFromEbay(orders: unknown[]): SaleLine[] {
+  const out: SaleLine[] = [];
+  for (const raw of orders) {
+    const o = (raw ?? {}) as Record<string, unknown>;
+    const cancel = text((o.cancelStatus as Record<string, unknown> | undefined)?.cancelState);
+    if (cancel === 'CANCELED' || cancel === 'IN_PROGRESS') continue;
+    if (['PENDING', 'FAILED', 'FULLY_REFUNDED'].includes(text(o.orderPaymentStatus))) continue;
+    for (const rawLine of Array.isArray(o.lineItems) ? o.lineItems : []) {
+      const l = (rawLine ?? {}) as Record<string, unknown>;
+      const quantity = Number(l.quantity);
+      if (!Number.isInteger(quantity) || quantity <= 0) continue;
+      out.push({
+        channel: 'ebay',
+        lineId: `ebay:${l.lineItemId}`,
+        orderId: `ebay:${o.orderId}`,
+        order: text(o.orderId),
+        sku: text(l.sku),
+        title: text(l.title) || 'Untitled product',
+        quantity,
+        orderedAt: text(o.creationDate),
+      });
+    }
+  }
+  return out;
+}
+
+/** Etsy calls an order a receipt and its lines transactions. */
+export function linesFromEtsy(receipts: unknown[]): SaleLine[] {
+  const out: SaleLine[] = [];
+  for (const raw of receipts) {
+    const r = (raw ?? {}) as Record<string, unknown>;
+    if (r.is_paid === false) continue;
+    if (['canceled', 'fully refunded', 'payment processing'].includes(text(r.status).toLowerCase())) continue;
+    const created = Number(r.created_timestamp ?? r.create_timestamp);
+    for (const rawLine of Array.isArray(r.transactions) ? r.transactions : []) {
+      const t = (rawLine ?? {}) as Record<string, unknown>;
+      const quantity = Number(t.quantity);
+      if (t.is_digital === true || !Number.isInteger(quantity) || quantity <= 0) continue;
+      const options = (Array.isArray(t.variations) ? t.variations : [])
+        .map(v => text((v as Record<string, unknown> | null)?.formatted_value)).filter(Boolean);
+      out.push({
+        channel: 'etsy',
+        lineId: `etsy:${t.transaction_id}`,
+        orderId: `etsy:${r.receipt_id}`,
+        order: `#${r.receipt_id}`,
+        sku: text(t.sku),
+        title: [text(t.title), ...options].filter(Boolean).join(' · ') || 'Untitled product',
+        quantity,
+        orderedAt: new Date(created * 1000).toISOString(),
+      });
+    }
+  }
+  return out;
+}
+
+/** "Shopify · 3 orders", or "3 orders (Shopify 2, eBay 1)". Kept with the stock change. */
+export function describeOrders(lines: Array<Pick<SaleLine, 'channel' | 'orderId'>>): string {
+  const per = CHANNELS
+    .map(c => [CHANNEL_NAME[c], new Set(lines.filter(l => l.channel === c).map(l => l.orderId)).size] as const)
+    .filter(([, n]) => n > 0);
+  const total = per.reduce((n, [, x]) => n + x, 0);
+  const label = `${total} order${total === 1 ? '' : 's'}`;
+  return per.length === 1 ? `${per[0][0]} · ${label}` : `${label} (${per.map(([name, n]) => `${name} ${n}`).join(', ')})`;
 }
 
 const key = (sku: string) => sku.trim().toUpperCase();
@@ -94,7 +177,7 @@ export function groupSales(lines: SaleLine[], stock: StockRow[]): Pick<SalesResp
       groups.set(item.sku, g);
     }
     g.sold += line.quantity;
-    g.lines.push({ lineId: line.lineId, order: line.order, quantity: line.quantity, orderedAt: line.orderedAt });
+    g.lines.push({ channel: line.channel, lineId: line.lineId, order: line.order, quantity: line.quantity, orderedAt: line.orderedAt });
     if (item.edited_at && new Date(item.edited_at) > new Date(line.orderedAt)) g.editedAt = item.edited_at;
   }
 

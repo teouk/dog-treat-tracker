@@ -1,37 +1,85 @@
 import { getDb } from '@/lib/db';
-import { fetchShopifyOrders } from './shopify';
-import { groupSales, linesFromShopify, type SaleLine, type SalesResponse, type StockRow } from './plan';
+import { fetchEbayOrders, ebayConfigured } from './ebay';
+import { fetchEtsyOrders, etsyConfigured } from './etsy';
+import { ShopError } from './error';
+import { fetchShopifyOrders, shopifyConfigured } from './shopify';
+import {
+  CHANNELS, describeOrders, groupSales, linesFromEbay, linesFromEtsy, linesFromShopify,
+  type Channel, type SaleLine, type SalesResponse, type ShopStatus, type StockRow,
+} from './plan';
 
 const DAY = 86_400_000;
 /** Shopify only shares the last 60 days of orders. */
 const WINDOW_DAYS = 59;
 
+const SHOPS: Record<Channel, {
+  configured: () => boolean;
+  fetch: (since: string) => Promise<unknown[] | null>;
+  lines: (orders: unknown[]) => SaleLine[];
+}> = {
+  shopify: { configured: shopifyConfigured, fetch: fetchShopifyOrders, lines: linesFromShopify },
+  ebay: { configured: ebayConfigured, fetch: fetchEbayOrders, lines: linesFromEbay },
+  etsy: { configured: etsyConfigured, fetch: fetchEtsyOrders, lines: linesFromEtsy },
+};
+
 /**
- * Orders count from the first time the list is opened. DEPO was counted by
+ * A shop's orders count from the moment it was connected. DEPO was kept by
  * hand before that, so older orders must never come off it.
  */
-async function salesStart(): Promise<string> {
+export async function salesStart(channel: Channel): Promise<string> {
   const sql = getDb();
+  const key = `sales_since_${channel}`;
   await sql`
-    INSERT INTO settings (key, value) VALUES ('sales_since_shopify', ${new Date().toISOString()})
+    INSERT INTO settings (key, value) VALUES (${key}, ${new Date().toISOString()})
     ON CONFLICT (key) DO NOTHING
   `;
-  const rows = await sql`SELECT value FROM settings WHERE key = 'sales_since_shopify'` as Array<{ value: string }>;
+  const rows = await sql`SELECT value FROM settings WHERE key = ${key}` as Array<{ value: string }>;
   return rows[0].value;
 }
 
-export type OpenSales = Omit<SalesResponse, 'connected' | 'last'> & { lines: Map<string, SaleLine> };
+/** One shop failing must not hide the others, so its error becomes its status. */
+async function readShop(channel: Channel): Promise<{ status: ShopStatus; lines: SaleLine[] }> {
+  const shop = SHOPS[channel];
+  if (!shop.configured()) return { status: { channel, state: 'setup' }, lines: [] };
+  try {
+    const now = new Date();
+    const sql = getDb();
+    const rows = await sql`SELECT value FROM settings WHERE key = ${`sales_since_${channel}`}` as Array<{ value: string }>;
+    const start = rows[0] ? new Date(rows[0].value) : now;
+    const since = new Date(Math.max(start.getTime(), now.getTime() - WINDOW_DAYS * DAY)).toISOString();
+    const orders = await shop.fetch(since);
+    if (!orders) return { status: { channel, state: 'connect' }, lines: [] };
+    if (!rows[0]) await salesStart(channel);
+    // Etsy filters by whole seconds, so hold every shop to the exact moment.
+    const lines = shop.lines(orders).filter(l => !(new Date(l.orderedAt) < start));
+    return { status: { channel, state: 'ok', since }, lines };
+  } catch (e) {
+    if (!(e instanceof ShopError)) console.error(`[sales] ${channel}:`, e);
+    return {
+      status: {
+        channel,
+        // Shopify has no connect screen here, so it can only report the problem.
+        state: e instanceof ShopError && e.reconnect && channel !== 'shopify' ? 'connect' : 'error',
+        error: e instanceof ShopError ? e.message : 'These orders could not be read.',
+      },
+      lines: [],
+    };
+  }
+}
+
+export type OpenSales = Omit<SalesResponse, 'last'> & { lines: Map<string, SaleLine> };
 
 /** Every order line since the start that nobody has confirmed yet. */
-export async function openShopifySales(token: string): Promise<OpenSales> {
+export async function openSales(channels: readonly Channel[] = CHANNELS): Promise<OpenSales> {
   const sql = getDb();
-  const start = await salesStart();
-  const since = new Date(Math.max(new Date(start).getTime(), Date.now() - WINDOW_DAYS * DAY)).toISOString();
-  const all = linesFromShopify(await fetchShopifyOrders(token, since));
+  const read = await Promise.all(channels.map(readShop));
+  const all = read.flatMap(r => r.lines);
+  const shops = read.map(r => r.status);
+  if (all.length === 0) return { shops, groups: [], unmatched: [], lines: new Map() };
 
   const [handled, stock] = await Promise.all([
-    sql`SELECT line_id FROM sales_lines WHERE channel = 'shopify' AND line_id = ANY(${all.map(l => l.lineId)})`
-      .then(r => r as Array<{ line_id: string }>),
+    sql`SELECT channel || ':' || line_id AS id FROM sales_lines WHERE channel || ':' || line_id = ANY(${all.map(l => l.lineId)})`
+      .then(r => r as Array<{ id: string }>),
     sql`
       SELECT i.sku,
              COALESCE(NULLIF(btrim(i.shop_name), ''), i.product_name) AS name,
@@ -44,9 +92,9 @@ export async function openShopifySales(token: string): Promise<OpenSales> {
     `.then(r => r as StockRow[]),
   ]);
 
-  const done = new Set(handled.map(h => h.line_id));
+  const done = new Set(handled.map(h => h.id));
   const lines = all.filter(l => !done.has(l.lineId));
-  return { since, ...groupSales(lines, stock), lines: new Map(lines.map(l => [l.lineId, l])) };
+  return { shops, ...groupSales(lines, stock), lines: new Map(lines.map(l => [l.lineId, l])) };
 }
 
 /** The most recent confirmation still in force: the one Undo applies to. */
@@ -81,9 +129,10 @@ export async function confirmSales(
   const sql = getDb();
   const id = crypto.randomUUID();
   const orders = new Set(lines.map(l => l.orderId)).size;
-  const reason = `Shopify · ${orders} order${orders === 1 ? '' : 's'}`;
+  const reason = describeOrders(lines);
+  const channels = CHANNELS.filter(c => lines.some(l => l.channel === c)).join(',');
   const payload = JSON.stringify(lines.map(l => ({
-    line_id: l.lineId, order_id: l.orderId, order_name: l.order, sku: l.appSku, quantity: l.quantity, ordered_at: l.orderedAt,
+    channel: l.channel, line_id: l.lineId.slice(l.channel.length + 1), order_id: l.orderId.slice(l.channel.length + 1), order_name: l.order, sku: l.appSku, quantity: l.quantity, ordered_at: l.orderedAt,
   })));
 
   try {
@@ -93,9 +142,9 @@ export async function confirmSales(
       ),
       recorded AS (
         INSERT INTO sales_lines (channel, line_id, order_id, order_name, sku, quantity, ordered_at, batch_id)
-        SELECT 'shopify', x.line_id, x.order_id, x.order_name, x.sku, x.quantity, x.ordered_at, ${id}
+        SELECT x.channel, x.line_id, x.order_id, x.order_name, x.sku, x.quantity, x.ordered_at, ${id}
         FROM jsonb_to_recordset(${payload}::jsonb)
-          AS x(line_id text, order_id text, order_name text, sku text, quantity int, ordered_at timestamptz)
+          AS x(channel text, line_id text, order_id text, order_name text, sku text, quantity int, ordered_at timestamptz)
         RETURNING 1
       ),
       prev AS (
@@ -116,7 +165,7 @@ export async function confirmSales(
       ),
       batch AS (
         INSERT INTO sales_batches (id, channel, confirmed_by, order_count, items)
-        SELECT ${id}, 'shopify', ${actor}, ${orders},
+        SELECT ${id}, ${channels}, ${actor}, ${orders},
                COALESCE((SELECT jsonb_agg(jsonb_build_object('sku', sku, 'qty', before_qty - after_qty)) FROM upd), '[]'::jsonb)
         RETURNING 1
       )
@@ -149,7 +198,7 @@ export async function undoSales(id: string, actor: string | null): Promise<{ und
     ),
     logged AS (
       INSERT INTO stock_adjustments (sku, delta, before_qty, after_qty, reason, adjusted_by, source)
-      SELECT sku, qty, after_qty - qty, after_qty, 'Undo Shopify sales', ${actor}, 'sale' FROM upd
+      SELECT sku, qty, after_qty - qty, after_qty, 'Undo shop sales', ${actor}, 'sale' FROM upd
       RETURNING 1
     ),
     reopened AS (

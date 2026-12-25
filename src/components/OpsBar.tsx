@@ -227,7 +227,7 @@ export default function OpsBar({ channels, now, syncAll, menuItems, onReceive, o
           onClick={onSales}
           aria-haspopup="dialog"
           aria-label="Shop sales"
-          title="Take Shopify sales off DEPO"
+          title="Take shop sales off DEPO"
           className={`${quiet} inline-flex h-11 w-11 shrink-0 items-center justify-center gap-2 rounded-lg lg:w-auto lg:px-3.5`}
         >
           <IconReceipt size={17} className="text-ink-2" />
